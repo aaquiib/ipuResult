@@ -55,3 +55,6 @@ ipu_results.dump
 # minor-project presentation deck (binary, not part of the app)
 presentation/*.pptx
 presentation/*.ppt
+
+# personal resume-prep notes, not part of the shipped project
+resume.md
