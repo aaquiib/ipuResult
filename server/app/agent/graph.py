@@ -14,9 +14,10 @@ are built once (closing over bound ChatGroq clients) when the graph is first
 compiled, not per request.
 """
 import json
+import time
 from typing import Literal
 
-from groq import BadRequestError
+from groq import BadRequestError, RateLimitError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_groq import ChatGroq
 from langgraph.graph import END, START, StateGraph
@@ -27,6 +28,20 @@ from app.agent.state import AmbiguityCheck, ChatState
 from app.config import GROQ_API_KEY, GROQ_MODEL
 
 MAX_ROUNDS = 6
+
+
+def _invoke_with_rate_limit_retry(llm, messages, max_attempts=3):
+    """Groq's per-minute token limit can trip under bursty traffic even for a
+    single well-formed request. Retry with a short backoff before giving up —
+    distinct from the BadRequestError path, since there's nothing wrong with
+    the request itself for the model to self-correct."""
+    for attempt in range(max_attempts):
+        try:
+            return llm.invoke(messages)
+        except RateLimitError:
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(2 ** attempt)
 
 
 def _history_messages(history):
@@ -147,9 +162,9 @@ def _build_graph():
                 + [HumanMessage(content=state["question"][:2000])])
         try:
             result: AmbiguityCheck = ambiguity_llm.invoke(msgs)
-        except BadRequestError:
-            # Fail open: if the classifier call itself gets rejected, don't block
-            # the whole feature on it — let the main agent attempt an answer.
+        except (BadRequestError, RateLimitError):
+            # Fail open: if the classifier call itself gets rejected or rate-limited,
+            # don't block the whole feature on it — let the main agent attempt an answer.
             return {"ambiguous": False, "clarification": None}
         return {
             "ambiguous": bool(result.is_ambiguous),
@@ -158,7 +173,17 @@ def _build_graph():
 
     def agent(state: ChatState) -> dict:
         try:
-            response = agent_llm.invoke(state["messages"])
+            response = _invoke_with_rate_limit_retry(agent_llm, state["messages"])
+        except RateLimitError:
+            # Exhausted the retries below — a transient infra issue, not something
+            # the model can self-correct by rewriting its SQL, so this is terminal
+            # rather than looping back through agent like the BadRequestError path.
+            return {
+                "answer": "The assistant is temporarily rate-limited by the model "
+                          "provider — please try again in a few seconds.",
+                "status": "rate_limited",
+                "round": state["round"] + 1,
+            }
         except BadRequestError as e:
             # Groq occasionally rejects a generation outright (malformed tool-call
             # JSON, or the model answering in plain text instead of calling

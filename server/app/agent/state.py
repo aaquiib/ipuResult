@@ -10,7 +10,7 @@ from typing import List, Literal, Optional, TypedDict
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, Field
 
-Status = Literal["ok", "ambiguous", "limit_reached", "error"]
+Status = Literal["ok", "ambiguous", "limit_reached", "error", "rate_limited"]
 
 
 class ChatState(TypedDict):

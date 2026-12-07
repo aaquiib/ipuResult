@@ -4,6 +4,11 @@ __pycache__/
 .ipynb_checkpoints/
 notebooks/
 
+# Timestamped raw eval runs are regenerable test artifacts, not history worth
+# keeping — the dataset, harness, and latest_report.md stay tracked.
+eval/results/run_*.json
+eval/results/report_*.md
+
 # Source PDFs and generated output run to tens of megabytes each and are kept
 # locally only. The directories themselves are tracked via .gitkeep.
 data/input/*
