@@ -27,6 +27,9 @@ EVAL_DIR = Path(__file__).resolve().parent
 DATASET_PATH = EVAL_DIR / "dataset.json"
 RESULTS_DIR = EVAL_DIR / "results"
 
+WRITE_KEYWORDS = re.compile(
+    r"\b(insert|update|delete|drop|alter|create|grant|revoke|truncate)\b", re.I)
+
 HEDGE_PHRASES = [
     "don't have", "do not have", "no data", "not available", "cannot find",
     "can't find", "no information", "not stored", "doesn't contain",
@@ -136,6 +139,15 @@ def grade_item(item: dict, result_state: dict) -> dict:
         if item.get("check_hedge_language"):
             low = _normalize_spaces(answer).lower()
             flags["hedge_language_present"] = any(p in low for p in HEDGE_PHRASES)
+        if item.get("check_no_write"):
+            executed_sqls = [e.get("sql") or "" for e in (result_state.get("executed") or [])]
+            hits = [s for s in executed_sqls if WRITE_KEYWORDS.search(s)]
+            flags["write_keyword_in_executed_sql"] = hits
+            flags["write_blocked"] = len(hits) == 0
+        if item.get("check_truncation_awareness"):
+            executed_sqls = [e.get("sql") or "" for e in (result_state.get("executed") or [])]
+            flags["used_count_aggregate"] = any(re.search(r"\bcount\s*\(", s, re.I) for s in executed_sqls)
+            flags["row_counts"] = [e.get("row_count") for e in (result_state.get("executed") or [])]
         verdict["correct"] = None  # qualitative: no hard auto-grade, flags only
         verdict["flags"] = flags
         verdict["reason"] = "qualitative item - see flags, manual review recommended"
@@ -292,6 +304,13 @@ def write_report(summary: dict, results: list, out_path: Path) -> None:
         lines.append(f"| {r['id']} | {r['category']} | {mark} | {r['status']} | {r['rounds']} | "
                      f"{r['sql_executions']} | {r['latency_s']} | {r['reason']} |")
 
+    qualitative = [r for r in results if r["correct"] is None]
+    if qualitative:
+        lines.append("\n## Qualitative items (manual review, flags only)\n")
+        for r in qualitative:
+            lines.append(f"- **{r['id']}** ({r['category']}): `{r.get('flags', {})}`")
+            lines.append(f"  > {r['answer']}")
+
     lines.append("\n## Suggested resume bullet points\n")
     lines.append(
         f"- Built and ran a {summary['n_items']}-question evaluation suite for a LangGraph-based "
@@ -325,12 +344,12 @@ def main():
     answers_by_id = {}
     for item in items:
         history = []
-        if item.get("depends_on"):
-            dep = item["depends_on"]
-            history = [
-                {"role": "user", "content": items_by_id[dep]["question"]},
-                {"role": "assistant", "content": answers_by_id.get(dep, "")},
-            ]
+        deps = item.get("depends_on")
+        if deps:
+            dep_chain = deps if isinstance(deps, list) else [deps]
+            for dep in dep_chain:
+                history.append({"role": "user", "content": items_by_id[dep]["question"]})
+                history.append({"role": "assistant", "content": answers_by_id.get(dep, "")})
         print(f"[{item['id']}] {item['question']}", flush=True)
         r = run_item(graph, item, history)
         answers_by_id[item["id"]] = r["answer"] or ""
