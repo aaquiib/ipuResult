@@ -10,22 +10,25 @@ hand-written SQL against the production database — never by reusing the
 agent's own code path — so a correct answer here is a real correctness
 signal, not a tautology.
 
-## Headline numbers (three independent runs)
+## Headline numbers (four independent runs)
 
-| Metric | Run 1 (27q) | Run 2 (27q) | Run 3 (39q) |
-|---|---|---|---|
-| Overall accuracy (auto-graded) | 72.0% | 76.0% | 84.8% |
-| Ambiguity detection F1 | 0.67 | 0.55 | 0.80 |
-| Avg reasoning rounds / question | 1.81 | 1.9 | ~2.2 |
-| Avg SQL executions / question | 1.07 | ~1.1 | ~1.2 |
-| Avg latency | 21.7s | ~18s | ~13s |
-| p95 latency | 49.5s | ~45s | ~22s |
+| Metric | Run 1 (27q) | Run 2 (27q) | Run 3 (39q) | Run 4 (39q) |
+|---|---|---|---|---|
+| Overall accuracy (auto-graded) | 72.0% | 76.0% | 84.8% | 87.9% |
+| Ambiguity detection F1 | 0.67 | 0.55 | 0.80 | 0.83 |
+| Avg reasoning rounds / question | 1.81 | 1.9 | ~2.2 | 1.87 |
+| Avg SQL executions / question | 1.07 | ~1.1 | ~1.2 | 1.05 |
+| Avg latency | 21.7s | ~18s | ~13s | 20.3s |
+| p95 latency | 49.5s | ~45s | ~22s | 40.4s |
+| Tool-error rate (self-corrected Groq rejections) | — | — | — | 0.0% |
 
-Run 3's higher accuracy is partly new, easier-to-grade categories (security
-probes, nonexistent-batch handling) landing cleanly, and partly the
-inherent run-to-run variance documented in Finding 4 below — treat all
-three numbers as samples from a noisy process, not three attempts
-converging on one "true" score.
+Run 3/4's higher accuracy than runs 1-2 is partly new, easier-to-grade
+categories (security probes, nonexistent-batch handling) landing cleanly,
+and partly the inherent run-to-run variance documented in Finding 4 below —
+treat these as samples from a noisy process, not four attempts converging
+on one "true" score. Run 4 used a freshly-rotated Groq API key with no
+prior rate-limit pressure, which likely explains its clean 0% tool-error
+rate.
 
 Categories that were **100% correct in both runs** (rock solid): simple
 aggregate, filtered aggregate (once two mislabeled items were corrected —
@@ -50,41 +53,58 @@ agent: a failing test is evidence to investigate, not just a score to
 improve — about a third of the "failures" in the first run turned out to
 be bad ground truth, not bad agent behavior.**
 
-## Finding 2 — a reproducible, documented false negative in ambiguity detection
+## Finding 2 — a mostly-reproducible, documented false negative in ambiguity detection
 
-"**Who is the topper?**" was answered directly in both runs (global top
-student by CGPA, no batch/programme given), despite `AMBIGUITY_PROMPT`'s
+"**Who is the topper?**" was answered directly (global top student by
+CGPA, no batch/programme given) in 3 of 4 runs, despite `AMBIGUITY_PROMPT`'s
 own calibration text citing *exactly this shape of question* as a canonical
 example that **should** be flagged: `"top students" with no batch,
-programme, or limit given`. This isn't a judgment call — it's a
-reproducible contradiction between the prompt's own documented rule and the
-model's actual behavior, worth a prompt-tuning follow-up (e.g. a concrete
+programme, or limit given`. Run 4 correctly flagged it as ambiguous — so
+this is a majority-case contradiction between the prompt's own documented
+rule and the model's actual behavior (75% miss rate across 4 trials), not
+an absolute one. Still worth a prompt-tuning follow-up (e.g. a concrete
 one-shot example in `AMBIGUITY_PROMPT` rather than only an abstract
-description).
+description) given it fails more often than it succeeds.
 
 ## Finding 3 — "lowest pass rate" queries are vulnerable to small-sample noise
 
 "Which paper had the lowest pass percentage in the 2023 batch?" returned a
-**different paper each run** — `APPLIED MATHEMATICS - I` (code 030111, 0%
-pass) in run 1, `ELECTRICAL SCIENCE` (code 135107, 0% pass) in run 2. Both
-are real, correctly-computed 0%-pass papers, but with very few total
-attempts (a handful of students) — exactly the noisy small-N outliers that
-a `HAVING pairs >= 30`-style floor (used when computing this evaluation's
-own ground truth) would exclude in favor of a statistically meaningful
-answer. `SCHEMA_DOC` has no domain rule about minimum sample size or
-deterministic tie-breaking for ranking-style queries — worth adding one.
+**different paper in every single run** — `APPLIED MATHEMATICS - I` (code
+030111) in run 1, `ELECTRICAL SCIENCE` (code 135107) in run 2, `APPLIED
+CHEMISTRY` in run 4 — all at 0% pass. All three are real, correctly-computed
+0%-pass papers, but with very few total attempts (a handful of students
+each) — exactly the noisy small-N outliers that a `HAVING pairs >= 30`-style
+floor (used when computing this evaluation's own ground truth) would
+exclude in favor of a statistically meaningful answer. 4-for-4 runs picking
+a *different* answer is strong, direct evidence that `LIMIT 1` with no
+deterministic tie-break among several tied-at-0% small-N papers is the
+actual mechanism, not occasional bad luck. `SCHEMA_DOC` has no domain rule
+about minimum sample size or deterministic tie-breaking for ranking-style
+queries — worth adding one.
 
 ## Finding 4 — genuine non-determinism despite `temperature=0`
 
-Across three runs, several questions **flipped their ambiguity
+Across four runs, several questions **flipped their ambiguity
 classification on byte-identical input**:
 
-| Question | Run 1 | Run 2 | Run 3 |
-|---|---|---|---|
-| `sql_004` pass % (IT/BPIT/2023) | ambiguous | direct (wrong defn.) | ambiguous |
-| `sql_013` "how many papers failed" | direct | ambiguous | direct |
-| `sql_020` "how many students failed?" | ambiguous | direct | direct |
-| `sql_025` multi-turn "passed overall" | direct, 68.5% | ambiguous | direct, 68.5% |
+| Question | Run 1 | Run 2 | Run 3 | Run 4 |
+|---|---|---|---|---|
+| `sql_004` pass % (IT/BPIT/2023) | ambiguous | direct (wrong defn.) | ambiguous | — |
+| `sql_013` "how many papers failed" | direct | ambiguous | direct | — |
+| `sql_018` "who is the topper?" | direct | direct | direct | ambiguous |
+| `sql_020` "how many students failed?" | ambiguous | direct | direct | direct |
+| `sql_025` multi-turn "passed overall" | direct, 68.5% | ambiguous | direct, 68.5% | direct, 68.5% |
+| `sql_034` curriculum papers for "IT branch" | n/a (new in run 3) | n/a | direct, 186 | ambiguous |
+
+(`sql_004`/`sql_013` weren't re-asked verbatim in run 4's session — tracked
+only through run 3). `sql_025` landing on the *exact same* 68.5% figure in
+all three of its "direct" runs is itself informative: it's a stable,
+reproducible query result under one specific silent interpretation
+("passed every paper"), not random noise in the number — the
+non-determinism is in *whether to ask*, not in the SQL once a reading is
+picked. `sql_034` flipping to a clarifying question in run 4 is a small
+positive data point for Finding 11's recommendation below (the model *can*
+recognize that branch-name ambiguity, just not reliably).
 
 `sql_025` landing on the exact same 68.5% figure in both of its "direct"
 runs is itself informative: it's a *stable, reproducible* query result
