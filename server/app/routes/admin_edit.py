@@ -8,6 +8,7 @@ from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.agent.cache import invalidate_cache
 from app.auth import (
     AdminPrincipal,
     require_admin,
@@ -95,6 +96,7 @@ def add_branch(body: AddBranchBody, db: Session = Depends(get_db),
     db.add(branch)
     try:
         db.commit()
+        invalidate_cache()  # the SQL assistant's cached answers and name lookups
     except IntegrityError:
         db.rollback()
         return JSONResponse({"ok": False, "error": "This branch already exists for the programme"}, status_code=409)
@@ -201,6 +203,7 @@ def add_result(body: AddResultBody, db: Session = Depends(get_db),
         db.flush()
         recompute_for_student(db, student.id)
         db.commit()
+        invalidate_cache()  # the SQL assistant's cached answers and name lookups
     except IntegrityError:
         db.rollback()
         return JSONResponse(
@@ -237,6 +240,7 @@ def edit(body: EditBody, db: Session = Depends(get_db),
             )
         old_student.masterStudentId = new_student.masterStudentId
         db.commit()
+        invalidate_cache()  # the SQL assistant's cached answers and name lookups
         student = load_student(db, student_id=new_student.id)
         return {"ok": True, "student": student_json(student)}
 
@@ -289,6 +293,7 @@ def edit(body: EditBody, db: Session = Depends(get_db),
             else:
                 setattr(existing, body.field, v)
             db.commit()
+            invalidate_cache()  # the SQL assistant's cached answers and name lookups
         except IntegrityError:
             db.rollback()
             return JSONResponse(
@@ -330,6 +335,7 @@ def edit(body: EditBody, db: Session = Depends(get_db),
         student_id = existing.studentId
         recompute_for_student(db, student_id)
         db.commit()
+        invalidate_cache()  # the SQL assistant's cached answers and name lookups
 
         student = load_student(db, student_id=student_id)
         return {"ok": True, "student": student_json(student)}

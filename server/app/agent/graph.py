@@ -1,238 +1,355 @@
-"""LangGraph workflow for the Natural Language SQL Academic Assistant.
+"""The Natural Language SQL Academic Assistant: a LangGraph workflow, not an agent loop.
 
-    START -> build_messages -> check_ambiguity -+-[ambiguous]-> clarify -> END
-                                                 +-[clear]----> agent
-    agent -+-[no tool_calls]--------------------------------------------> END
-           +-[tool_calls, round < MAX_ROUNDS]--> validate
-           +-[tool_calls, round >= MAX_ROUNDS]-> limit_reached -> END
-    validate -+-[all invalid]-> agent      (self-correction: error fed back, no DB hit)
-              +-[any valid]---> execute
-    execute -> agent
+Code decides the order of steps; the LLM fills in exactly two of them:
 
-check_ambiguity and agent are the only two nodes that call the model; both
-are built once (closing over bound ChatGroq clients) when the graph is first
-compiled, not per request.
+    guard -> understand (LLM 1) -> check_frame -> resolve -> write_sql (LLM 2) -> validate -> execute
+          -> check_result -> respond
+    validate / execute failed -> write_sql again with the reason (at most 2 retries) -> give_up
+    any step can finish early (refuse, ask, not found, cache hit) -> respond
+
+| Node         | LLM? | Does                                                                     |
+|--------------|------|--------------------------------------------------------------------------|
+| guard        | no   | empty / too long / control characters                                    |
+| understand   | yes  | intent + frame (values with quotes). Write requests, off-topic, help end |
+| check_frame  | no   | evidence check of every value (ask if unchecked) + CGPA/semester trap    |
+| resolve      | no   | names to ids (or ask / not found); cache lookup                          |
+| write_sql    | yes  | one query over the three views, or NOT_AVAILABLE                         |
+| validate     | no   | parser + agreement + maths checks; typed-but-missed values; pass basis   |
+| execute      | no   | views + read-only run + tie probe + "N students" check                   |
+| check_result | no   | empty / impossible / cut off / scope warnings / named student missing    |
+| give_up      | no   | after 3 failed attempts                                                  |
+| respond      | no   | renders the answer; fills the cache                                      |
+
+Design notebook: server/notebooks/sql_agent_v3.ipynb (built from the same code).
 """
-import json
-import time
-from typing import Literal
+import re
+import unicodedata
+from typing import Any, Optional, TypedDict
 
-from groq import BadRequestError, RateLimitError
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_groq import ChatGroq
 from langgraph.graph import END, START, StateGraph
 
-from app.agent.prompts import AMBIGUITY_PROMPT, SYSTEM_PROMPT
-from app.agent.sql_tool import RUN_SQL_TOOL, execute_sql, validate_sql
-from app.agent.state import AmbiguityCheck, ChatState
-from app.config import GROQ_API_KEY, GROQ_MODEL
+from app.agent import cache
+from app.agent.checks import (basis_unclear, check_sql, strip_display_rounding, validation_errors)
+from app.agent.constants import MAX_ROWS
+from app.agent.frame import (BASIS_QUESTION, check_frame, confirm_question, frame_summary, llm_understand,
+                             meaning_trap, unmatched_mentions)
+from app.agent.llm import RateLimitError, SpendCapReached
+from app.agent.results import (count_columns, entity_split, fmt_value, impossible_values, is_empty_result,
+                               limit_of, render, scope_warnings, semesters_with_data, small_rows_warning,
+                               tie_limit)
+from app.agent.runner import run_readonly
+from app.agent.scope import adopt_mentions, describe, mention_question, resolve_scope
+from app.agent.sql_writer import extract_sql, llm_write_sql, sql_request
+from app.agent.views import wrap_with_views
 
-MAX_ROUNDS = 6
+MAX_ATTEMPTS = 3            # 1 try + 2 retries
+MAX_QUESTION_CHARS = 1000
+HELP_TEXT = ("I answer questions about published GGSIPU B.Tech results, for example:\n"
+             "- average CGPA or SGPA of a batch, college, branch or semester\n"
+             "- top students, students above a CGPA, a student's record by roll number\n"
+             "- pass percentages, the hardest subjects, comparisons between colleges or branches\n"
+             "- grades and marks in a subject, results of an exam session (e.g. DEC 2023), regular vs reappear\n"
+             "I can only read data, never change it.")
+RATE_LIMITED = "The model provider's rate limit was reached. Try again later."
+SPEND_CAP = "The assistant's model budget for this server is used up. Ask the administrator to raise it."
 
 
-def _invoke_with_rate_limit_retry(llm, messages, max_attempts=3):
-    """Groq's per-minute token limit can trip under bursty traffic even for a
-    single well-formed request. Retry with a short backoff before giving up —
-    distinct from the BadRequestError path, since there's nothing wrong with
-    the request itself for the model to self-correct."""
-    for attempt in range(max_attempts):
+class AgentState(TypedDict, total=False):
+    question: str
+    history: list
+    trace: list
+    frame: Any
+    previous_frame: Any
+    pending: Any
+    unmatched: dict
+    no_cache: bool
+    scope: dict
+    interpreted: str
+    cache_key: str
+    reply: str
+    tree: Any
+    final_sql: str
+    feedback: str
+    error: Optional[str]
+    attempts: int
+    df: Any
+    warnings: list
+    result: dict
+
+
+def step(state, *lines, **updates):
+    return {"trace": state.get("trace", []) + list(lines), **updates}
+
+
+def finish(state, status, answer, *lines, **extra):
+    return step(state, *lines, result={"status": status, "answer": answer, **extra})
+
+
+def guard(state):
+    q = unicodedata.normalize("NFKC", state.get("question") or "")
+    q = re.sub(r"[\x00-\x1f\x7f]+", " ", q).strip()
+    if not q:
+        return finish(state, "empty", "Please type a question.", "Guard: empty question")
+    if len(q) > MAX_QUESTION_CHARS:
+        return finish(state, "too_long", f"Please keep questions under {MAX_QUESTION_CHARS} characters.",
+                      "Guard: question too long")
+    return {"question": q}
+
+
+def make_understand(understand_fn):
+    def understand(state):
         try:
-            return llm.invoke(messages)
+            frame = understand_fn(state["question"], state.get("history", []))
         except RateLimitError:
-            if attempt == max_attempts - 1:
-                raise
-            time.sleep(2 ** attempt)
+            return finish(state, "rate_limited", RATE_LIMITED, "Understand: rate limit")
+        except SpendCapReached:
+            return finish(state, "rate_limited", SPEND_CAP, "Understand: spend cap reached")
+        if frame is None:
+            return finish(state, "refused", "I can't help with that request.", "Understand: the model refused")
+        line = f"Understand (LLM): {frame_summary(frame)}"
+        if frame.intent == "write_request":
+            return finish(state, "refused", "I can only read data. I can't change, add or delete anything.",
+                          line, "Refused by code: write requests never reach the SQL step")
+        if frame.intent == "off_topic":
+            return finish(state, "off_topic", "I can only answer questions about the exam results data.", line)
+        if frame.intent == "help":
+            return finish(state, "help", HELP_TEXT, line)
+        return step(state, line, frame=frame)
+    return understand
 
 
-def _history_messages(history):
-    msgs = []
-    for m in (history or [])[-10:]:
-        content = (m.get("content") or "")[:4000]
-        if not content:
-            continue
-        role = m.get("role")
-        if role == "user":
-            msgs.append(HumanMessage(content=content))
-        elif role == "assistant":
-            msgs.append(AIMessage(content=content))
-    return msgs
+def check_frame_node(state):
+    trace = list(state.get("trace", []))
+    frame, confirm, dropped = check_frame(state["frame"], state["question"], state.get("history", []), trace,
+                                          previous=state.get("previous_frame"), pending=state.get("pending"))
+    if confirm:
+        question, options = confirm_question(confirm)
+        trace.append("Frame check: asking the user to confirm instead of guessing or dropping")
+        return {"trace": trace, "frame": frame, "interpreted": describe(frame),
+                "result": {"status": "ask", "answer": question, "options": options, "pending": confirm}}
+    trap = meaning_trap(frame)
+    if trap:
+        trace.append("Meaning trap: the question is unclear, so asking instead of guessing")
+        return {"trace": trace, "frame": frame, "interpreted": describe(frame),
+                "result": {"status": "ask", "answer": trap[0], "options": trap[1]}}
+    unmatched = unmatched_mentions(state["question"], frame)
+    if unmatched:
+        trace.append("Frame check: typed by the user but not in the frame: "
+                     + ", ".join(f"{c} {sorted(v)}" for c, v in unmatched.items()) + " (checked against the SQL)")
+    return {"trace": trace, "frame": frame, "unmatched": unmatched, "no_cache": bool(dropped)}
 
 
-def build_messages(state: ChatState) -> dict:
-    messages = [SystemMessage(content=SYSTEM_PROMPT)]
-    messages += _history_messages(state["history"])
-    messages.append(HumanMessage(content=state["question"][:2000]))
-    return {"messages": messages}
+def resolve_node(state):
+    trace = list(state.get("trace", []))
+    frame = state["frame"]
+    scope, stopped = resolve_scope(frame, trace)
+    if stopped:
+        return {"trace": trace, "interpreted": describe(frame), "result": stopped}
+    key = cache.cache_key(frame, scope)
+    interpreted = describe(frame, scope)
+    hit = cache.get(key) if not state.get("no_cache") and not state.get("unmatched") else None
+    if hit:
+        trace.append("CACHE HIT: same meaning + same data version, so the saved answer is returned (no SQL written)")
+        return {"trace": trace, "scope": scope, "interpreted": interpreted, "cache_key": key,
+                "result": {**hit, "from_cache": True}}
+    return {"trace": trace, "scope": scope, "interpreted": interpreted, "cache_key": key}
 
 
-def route_after_ambiguity(state: ChatState) -> Literal["clarify", "agent"]:
-    return "clarify" if state.get("ambiguous") else "agent"
-
-
-def clarify(state: ChatState) -> dict:
-    text = state.get("clarification") or (
-        "Could you share more detail — which batch, semester, programme, "
-        "or metric did you mean?"
-    )
-    return {"answer": text, "status": "ambiguous", "executed": []}
-
-
-def route_after_agent(state: ChatState) -> Literal["agent", "end", "validate", "limit_reached"]:
-    if state.get("tool_error"):
-        # Groq rejected the generation outright (malformed tool-call JSON, or the
-        # model answering in plain text when a tool call was expected) — a nudge
-        # was already appended, so retry rather than failing the whole request.
-        return "limit_reached" if state["round"] >= MAX_ROUNDS else "agent"
-    last = state["messages"][-1]
-    if not getattr(last, "tool_calls", None):
-        return "end"
-    if state["round"] >= MAX_ROUNDS:
-        return "limit_reached"
-    return "validate"
-
-
-def limit_reached(state: ChatState) -> dict:
-    return {
-        "answer": "I couldn't finish answering within the query limit — "
-                  "try a more specific question.",
-        "status": "limit_reached",
-    }
-
-
-def validate(state: ChatState) -> dict:
-    """Deterministic SQL safety check — no LLM call, no DB access."""
-    last = state["messages"][-1]
-    tool_calls = getattr(last, "tool_calls", None) or []
-    new_messages = []
-    pending = []
-    for tc in tool_calls:
-        sql = (tc.get("args") or {}).get("sql", "")
-        err = validate_sql(sql)
-        if err:
-            new_messages.append(ToolMessage(content=json.dumps({"error": err}),
-                                             tool_call_id=tc["id"]))
-        else:
-            pending.append({"id": tc["id"], "sql": sql})
-    return {"messages": state["messages"] + new_messages, "pending": pending}
-
-
-def route_after_validate(state: ChatState) -> Literal["execute", "agent"]:
-    return "execute" if state.get("pending") else "agent"
-
-
-def execute(state: ChatState) -> dict:
-    """DB-touching node — only reached for SQL that already passed validate()."""
-    new_messages = []
-    executed = list(state.get("executed") or [])
-    for item in state.get("pending") or []:
-        outcome = execute_sql(item["sql"])
-        new_messages.append(ToolMessage(content=json.dumps(outcome)[:12000],
-                                         tool_call_id=item["id"]))
-        executed.append({
-            "sql": item["sql"],
-            "row_count": outcome.get("row_count"),
-            "error": outcome.get("error"),
-            "columns": outcome.get("columns"),
-            "rows": (outcome.get("rows") or [])[:10],
-        })
-    return {"messages": state["messages"] + new_messages, "executed": executed, "pending": []}
-
-
-_COMPILED = None
-
-
-def get_compiled_graph():
-    """Lazily build the graph on first use, so the API server can still start
-    without GROQ_API_KEY configured (the route checks for the key before ever
-    calling this)."""
-    global _COMPILED
-    if _COMPILED is None:
-        _COMPILED = _build_graph()
-    return _COMPILED
-
-
-def _build_graph():
-    base_llm = ChatGroq(model=GROQ_MODEL, api_key=GROQ_API_KEY, temperature=0, max_tokens=4096)
-    agent_llm = base_llm.bind_tools([RUN_SQL_TOOL])
-    ambiguity_llm = base_llm.with_structured_output(AmbiguityCheck)
-
-    def check_ambiguity(state: ChatState) -> dict:
-        msgs = ([SystemMessage(content=AMBIGUITY_PROMPT)]
-                + _history_messages(state["history"])
-                + [HumanMessage(content=state["question"][:2000])])
+def make_write_sql(write_sql_fn):
+    def write_sql(state):
+        attempt = state.get("attempts", 0) + 1
+        request = sql_request(state["question"], state.get("history", []), state["frame"], state["scope"],
+                              state.get("feedback", ""))
         try:
-            result: AmbiguityCheck = ambiguity_llm.invoke(msgs)
-        except (BadRequestError, RateLimitError):
-            # Fail open: if the classifier call itself gets rejected or rate-limited,
-            # don't block the whole feature on it — let the main agent attempt an answer.
-            return {"ambiguous": False, "clarification": None}
-        return {
-            "ambiguous": bool(result.is_ambiguous),
-            "clarification": result.clarifying_question if result.is_ambiguous else None,
-        }
-
-    def agent(state: ChatState) -> dict:
-        try:
-            response = _invoke_with_rate_limit_retry(agent_llm, state["messages"])
+            reply = write_sql_fn(request)
         except RateLimitError:
-            # Exhausted the retries below — a transient infra issue, not something
-            # the model can self-correct by rewriting its SQL, so this is terminal
-            # rather than looping back through agent like the BadRequestError path.
-            return {
-                "answer": "The assistant is temporarily rate-limited by the model "
-                          "provider — please try again in a few seconds.",
-                "status": "rate_limited",
-                "round": state["round"] + 1,
-            }
-        except BadRequestError as e:
-            # Groq occasionally rejects a generation outright (malformed tool-call
-            # JSON, or the model answering in plain text instead of calling
-            # run_sql) with a 400. Treat it like any other self-correctable
-            # mistake: feed the error back and retry, rather than failing the
-            # whole request — same philosophy as the validate -> agent loop.
-            reason = str(e).split("\n")[0][:300]
-            nudge = HumanMessage(content=(
-                f"Your previous attempt failed ({reason}). Call the run_sql tool "
-                "directly with a single valid SQL string in its `sql` argument — "
-                "don't write the query as plain text or markdown."
-            ))
-            return {
-                "messages": state["messages"] + [nudge],
-                "round": state["round"] + 1,
-                "tool_error": reason,
-            }
+            return finish(state, "rate_limited", RATE_LIMITED, "Write SQL: rate limit", attempts=attempt)
+        except SpendCapReached:
+            return finish(state, "rate_limited", SPEND_CAP, "Write SQL: spend cap reached", attempts=attempt)
+        if reply.strip().upper().startswith("NOT_AVAILABLE"):
+            missing = reply.split(":", 1)[1].strip() if ":" in reply else "the information needed"
+            return finish(state, "not_available", f"The data can't answer this. Missing: {missing}",
+                          f"Write SQL (LLM), attempt {attempt}: the views can't answer this", attempts=attempt)
+        return step(state, f"Write SQL (LLM), attempt {attempt}", attempts=attempt, reply=extract_sql(reply))
+    return write_sql
 
-        updates = {"messages": state["messages"] + [response], "round": state["round"] + 1,
-                   "tool_error": None}
-        if not getattr(response, "tool_calls", None):
-            content = (response.content or "").strip()
-            updates["answer"] = content or (
-                "I wasn't able to generate an answer for that — could you "
-                "rephrase or simplify the question?"
-            )
-            updates["status"] = "ok"
-        return updates
 
-    workflow = StateGraph(ChatState)
-    workflow.add_node("build_messages", build_messages)
-    workflow.add_node("check_ambiguity", check_ambiguity)
-    workflow.add_node("clarify", clarify)
-    workflow.add_node("agent", agent)
-    workflow.add_node("validate", validate)
-    workflow.add_node("execute", execute)
-    workflow.add_node("limit_reached", limit_reached)
+def reject(state, n, errors, lines=(), **updates):
+    reason = "; ".join(errors)
+    return step(state, *lines, f"Validate, attempt {n}: REJECTED ({reason})", error=reason, tree=None,
+                feedback=f"\n\nYour previous query was rejected: {reason}\nPrevious query: {state['reply']}\n"
+                         "Write a corrected query.", **updates)
 
-    workflow.add_edge(START, "build_messages")
-    workflow.add_edge("build_messages", "check_ambiguity")
-    workflow.add_conditional_edges("check_ambiguity", route_after_ambiguity,
-                                    {"clarify": "clarify", "agent": "agent"})
-    workflow.add_edge("clarify", END)
-    workflow.add_conditional_edges("agent", route_after_agent,
-                                    {"end": END, "validate": "validate",
-                                     "limit_reached": "limit_reached", "agent": "agent"})
-    workflow.add_conditional_edges("validate", route_after_validate,
-                                    {"execute": "execute", "agent": "agent"})
-    workflow.add_edge("execute", "agent")
-    workflow.add_edge("limit_reached", END)
 
-    return workflow.compile()
+def ask_from(state, lines, question, options, **updates):
+    return step(state, *lines, result={"status": "ask", "answer": question, "options": options}, **updates)
+
+
+def validate(state):
+    n = state["attempts"]
+    tree, err = check_sql(state["reply"])
+    if err:
+        return reject(state, n, [err])
+    tree, rounded = strip_display_rounding(tree)
+    lines = [f"Validate: ROUND removed from {rounded} output/sort expression(s); exact values are sorted and "
+             "checked, the answer rounds"] if rounded else []
+    frame, scope, updates = state["frame"], state["scope"], {}
+    if state.get("unmatched"):
+        frame, scope, missing, adopted = adopt_mentions(frame, scope, state["unmatched"], tree)
+        lines += adopted
+        if missing:
+            question, options = mention_question(missing)
+            return ask_from(state, lines + ["Validate: the user typed values that neither the frame nor the SQL "
+                                            "used; asking instead of guessing"], question, options)
+        trap = meaning_trap(frame)
+        if trap:
+            return ask_from(state, lines + ["Meaning trap: the question is unclear, so asking instead of guessing"],
+                            trap[0], trap[1], frame=frame)
+        updates = {"frame": frame, "scope": scope, "unmatched": {}, "interpreted": describe(frame, scope),
+                   "cache_key": cache.cache_key(frame, scope)}
+    if basis_unclear(tree, frame, scope):
+        return ask_from(state, lines + ["Validate: the SQL computes a pass rate over several papers and the user "
+                                        "didn't say which kind; asking"], *BASIS_QUESTION, **updates)
+    errors = validation_errors(tree, frame, scope)
+    if errors:
+        return reject(state, n, errors, lines, **updates)
+    return step(state, *lines, f"Validate, attempt {n}: parser check + agreement check passed", error=None,
+                tree=tree, **updates)
+
+
+def execute(state):
+    tree, n, order_col = tie_limit(state["tree"])
+    try:
+        df = run_readonly(wrap_with_views(tree))
+    except Exception as e:
+        reason = "database error: " + str(e).splitlines()[0][:200]
+        return step(state, f"Execute, attempt {state['attempts']}: {reason}", error=reason,
+                    feedback=f"\n\nYour previous query failed: {reason}\nPrevious query: {state['reply']}\n"
+                             "Write a corrected query.")
+    warnings, next_student = [], None
+    if n is not None and len(df) > n:
+        if order_col in df.columns and df[order_col].iloc[n] == df[order_col].iloc[n - 1]:
+            warnings.append(f"More rows are tied at {order_col} = {fmt_value(order_col, df[order_col].iloc[n])} than shown "
+                            f"(ties ordered by the query's second sort column).")
+        if "roll_number" in df.columns:
+            next_student = df["roll_number"].iloc[n]          # the first row the LIMIT cut off
+        df = df.iloc[:n]
+    split = entity_split(df, state["frame"], limit_of(state["tree"]))
+    if (not split and next_student is not None and state["frame"].n and n == state["frame"].n
+            and next_student in set(df["roll_number"])):
+        split = (f"LIMIT {n} cut off part of student {next_student}'s rows: the question asks for {n} students with "
+                 f"their details, and LIMIT counts rows. Pick the {n} students first (a CTE with ORDER BY ... "
+                 f"LIMIT {n}), then join their details")
+    if split:
+        return step(state, f"Execute, attempt {state['attempts']}: REJECTED ({split})", error=split,
+                    feedback=f"\n\nYour previous query was rejected: {split}\nPrevious query: {state['reply']}\n"
+                             "Write a corrected query.")
+    shown_sql = state["tree"].sql(dialect="mysql", pretty=True)
+    return step(state, f"Execute: ran read-only on the views ({len(df)} rows)", error=None, df=df,
+                warnings=warnings, final_sql=shown_sql)
+
+
+def check_result_node(state):
+    df, frame, scope = state["df"], state["frame"], state["scope"]
+    warnings = list(state.get("warnings", []))
+    sql = state["final_sql"]
+    if is_empty_result(df):
+        answer = "No matching data was found."
+        if scope["semesters"]:
+            sems = semesters_with_data(scope)
+            missing = [s for s in scope["semesters"] if s not in sems]
+            if missing:
+                answer += (f" This group has semester results only for semester(s) {', '.join(map(str, sems))}."
+                           if sems else " This group has no semester results at all.")
+        return finish(state, "no_data", answer, "Result check: no data", sql=sql)
+    bad = impossible_values(df)
+    if bad:
+        return finish(state, "failed_check", f"The result failed a sanity check ({bad}), so it isn't shown.",
+                      f"Result check: FAILED ({bad})", sql=sql)
+    if len(df) > MAX_ROWS:
+        df = df.iloc[:MAX_ROWS]
+        warnings.append(f"Only the first {MAX_ROWS} rows are shown.")
+    small = small_rows_warning(df, count_columns(state["tree"]))
+    if small:
+        warnings.append(small)
+    if scope["roll_numbers"] and "roll_number" in df.columns:
+        shown = set(df["roll_number"].astype(str))
+        missing = [r for r in scope["roll_numbers"] if r not in shown]
+        if missing:
+            warnings.append(f"Nothing matched for roll number(s) {', '.join(missing)}, so they aren't in the result.")
+    warnings += scope_warnings(frame, scope, state["tree"])
+    return finish(state, "ok", None, "Result check: ok" + (f", {len(warnings)} warning(s)" if warnings else ""),
+                  df=df, warnings=warnings, sql=sql, counts=count_columns(state["tree"]))
+
+
+def give_up(state):
+    return finish(state, "failed", "I couldn't build a correct, safe query for that. Try rephrasing it.",
+                  f"Gave up after {state['attempts']} attempts (last problem: {state.get('error')})")
+
+
+def respond(state):
+    res = dict(state["result"])
+    if res["status"] == "ok" and res.get("answer") is None:
+        res["answer"] = render(res["df"], res.get("counts", ()))
+    res["interpreted"] = state.get("interpreted")
+    if res["status"] == "ok" and state.get("cache_key") and not res.get("from_cache") and not state.get("no_cache"):
+        cache.put(state["cache_key"], {k: v for k, v in res.items() if k != "trace"})
+    res["trace"] = state.get("trace", [])
+    res["frame"] = state.get("frame")                 # the checked frame: next turn's frame memory
+    return {"result": res}
+
+
+def done_or(next_node):
+    return lambda s: "respond" if s.get("result") else next_node
+
+
+def retry_or(next_node):
+    return lambda s: next_node if not s.get("error") else ("write_sql" if s["attempts"] < MAX_ATTEMPTS else "give_up")
+
+
+def validated(s):
+    return "respond" if s.get("result") else retry_or("execute")(s)
+
+
+def build_agent(understand_fn=None, write_sql_fn=None):
+    """The two LLM steps are passed in, so the same graph runs with the real model or a scripted one."""
+    g = StateGraph(AgentState)
+    g.add_node("guard", guard)
+    g.add_node("understand", make_understand(understand_fn or llm_understand))
+    g.add_node("check_frame", check_frame_node)
+    g.add_node("resolve", resolve_node)
+    g.add_node("write_sql", make_write_sql(write_sql_fn or llm_write_sql))
+    g.add_node("validate", validate)
+    g.add_node("execute", execute)
+    g.add_node("check_result", check_result_node)
+    g.add_node("give_up", give_up)
+    g.add_node("respond", respond)
+    g.add_edge(START, "guard")
+    g.add_conditional_edges("guard", done_or("understand"), ["understand", "respond"])
+    g.add_conditional_edges("understand", done_or("check_frame"), ["check_frame", "respond"])
+    g.add_conditional_edges("check_frame", done_or("resolve"), ["resolve", "respond"])
+    g.add_conditional_edges("resolve", done_or("write_sql"), ["write_sql", "respond"])
+    g.add_conditional_edges("write_sql", done_or("validate"), ["validate", "respond"])
+    g.add_conditional_edges("validate", validated, ["execute", "write_sql", "give_up", "respond"])
+    g.add_conditional_edges("execute", retry_or("check_result"), ["check_result", "write_sql", "give_up"])
+    g.add_edge("check_result", "respond")
+    g.add_edge("give_up", "respond")
+    g.add_edge("respond", END)
+    return g.compile()
+
+
+_agent = None
+
+
+def get_agent():
+    """Compiled once, on first use."""
+    global _agent
+    if _agent is None:
+        _agent = build_agent()
+    return _agent
+
+
+def run(agent, question, history=(), previous_frame=None, pending=None):
+    out = agent.invoke({"question": question, "history": list(history), "previous_frame": previous_frame,
+                        "pending": pending, "trace": [], "attempts": 0})
+    return out["result"]

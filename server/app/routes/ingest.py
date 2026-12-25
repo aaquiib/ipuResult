@@ -24,6 +24,7 @@ from sqlalchemy import delete, func, text, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import OperationalError
 
+from app.agent.cache import invalidate_cache
 from app.auth import AdminPrincipal, COLLEGE_ADMIN, require_admin
 from app.db import SessionLocal
 from app.models import (
@@ -626,6 +627,7 @@ def _publish_worker(job: Dict[str, Any]):
         job["error"] = f"Publish failed: {e}"
     finally:
         db.close()
+        invalidate_cache()  # new students/papers/exams: the SQL assistant reloads its lookups
 
 
 @router.post("/ingest/{job_id}/publish")

@@ -67,9 +67,29 @@ ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 AUTH_SECRET = os.environ.get("AUTH_SECRET", "")
 
-# Natural Language SQL Academic Assistant (Groq)
+# Natural Language SQL Academic Assistant (app/agent/)
+#
+#   OPENAI_API_KEY      OpenAI key (sk-...). Model: OPENAI_MODEL, default gpt-4.1-mini.
+#   GROQ_API_KEY        Groq key (gsk_...), used when no OpenAI key is set. Model: GROQ_MODEL.
+#                       An OpenAI key (sk-...) placed in GROQ_API_KEY is also accepted.
+#   LLM_SPEND_CAP_USD   OpenAI only: calls stop once the estimated spend reaches this (default 2.00).
+#   LLM_USAGE_FILE      where token usage is recorded across restarts (default server/data/llm_usage.json).
+#   DATABASE_URL_READONLY  optional: a database user that can only SELECT the result tables.
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+if OPENAI_API_KEY or GROQ_API_KEY.startswith("sk-"):
+    LLM_PROVIDER = "openai"
+    LLM_API_KEY = OPENAI_API_KEY or GROQ_API_KEY
+    LLM_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+else:
+    LLM_PROVIDER = "groq"
+    LLM_API_KEY = GROQ_API_KEY
+    LLM_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+# USD per 1M tokens (gpt-4.1-mini list price); only used for the OpenAI spend cap.
+LLM_PRICE_PER_M = {"input": 0.40, "cached": 0.10, "output": 1.60}
+LLM_SPEND_CAP_USD = float(os.environ.get("LLM_SPEND_CAP_USD", "2.00"))
+LLM_USAGE_FILE = os.environ.get("LLM_USAGE_FILE", str(SERVER_ROOT / "data" / "llm_usage.json"))
+DATABASE_URL_READONLY = os.environ.get("DATABASE_URL_READONLY", "")
 
 # Session cookie: name + lifetime. The Next.js middleware reads the same name.
 SESSION_COOKIE = "ipu_admin_session"

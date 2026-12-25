@@ -14,3 +14,6 @@ eval/results/report_*.md
 data/input/*
 data/output/*
 !data/**/.gitkeep
+
+# The SQL assistant's LLM token-usage ledger (spend cap), local to each server.
+data/llm_usage.json

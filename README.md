@@ -76,10 +76,17 @@ server/                     FastAPI backend — API, auth, DB access, PDF parsin
 - **Branch and college admin management** — Super Admins can add branches and
   create college admin accounts. College admins are scoped to their own college.
 - **Natural Language SQL Academic Assistant** — ask questions about the results
-  in plain English; a Groq-hosted model (default `openai/gpt-oss-120b`, set
-  `GROQ_API_KEY` in `server/.env`) answers by running validated, read-only SQL
-  (SELECT-only, read-only transaction, statement timeout, 50-row cap) and every
-  executed query is shown alongside the answer
+  in plain English. A LangGraph workflow (`server/app/agent/`) where code decides
+  the steps and the LLM fills in two: it describes the question as a frame, with
+  the user's own words as evidence for every value, and writes one SQL query.
+  Code checks the evidence (asking instead of guessing), resolves college /
+  branch / subject names to exact ids, lets the SQL read only three semantic
+  views, rejects a query whose filters don't match the question, runs it
+  read-only (timeout, 50-row cap), checks the result and renders the answer.
+  The query, "Interpreted as" and how the question was handled are shown with
+  every answer. Model: `OPENAI_API_KEY` (default `gpt-4.1-mini`, with a spend
+  cap `LLM_SPEND_CAP_USD`) or `GROQ_API_KEY` in `server/.env`. Design notebook:
+  `server/notebooks/sql_agent_v3.ipynb`; tests: `server/tests/test_agent_*.py`
 
 ### Admin authentication
 
@@ -219,7 +226,7 @@ it via a rewrite in `next.config.mjs`, so browser requests stay same-origin.
 | `/api/download-excel` | GET | admin | `?batch=YYYY&semester=N`, or `&downloadAll=true` for the whole batch |
 | `/api/stats` | GET | public* | Batch aggregates; filter with batch, college, branch and section; *top/bottom performers only with an admin session |
 | `/api/cgpa-simulator` | POST | public | what-if papers → projected SGPA/CGPA (optionally combined with a stored record) |
-| `/api/admin/chat` | POST | admin | Natural Language SQL Academic Assistant (Groq) — plain-English question → read-only SQL → answer |
+| `/api/admin/chat` | POST | admin | Natural Language SQL Academic Assistant — plain-English question → checked frame → one validated read-only SQL query → answer (or a question back) |
 
 ## Data model
 

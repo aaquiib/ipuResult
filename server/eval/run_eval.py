@@ -1,7 +1,8 @@
 """Evaluation harness for the Natural Language SQL Academic Assistant.
 
-Invokes the compiled LangGraph agent (app.agent.graph) directly, once per
-question in eval/dataset.json -- bypassing the HTTP route and auth, since
+Runs the v3 workflow through app.agent.conversation.chat_turn (the function
+the /api/admin/chat route calls), once per question in eval/dataset.json --
+bypassing the HTTP route and auth, since
 this is an offline measurement tool, not a user-facing request. Each item is
 graded automatically (numeric tolerance match, substring-list match, or
 ambiguity-detection correctness) and the run is scored into accuracy,
@@ -10,6 +11,10 @@ eval/results/.
 
 Usage (from server/, with the venv active):
     python eval/run_eval.py
+
+Costs real model calls (about 2 per question). The old agent loop's harness is
+kept for reference in notebooks/legacy_react_agent.ipynb; eval/FINDINGS.md
+reports runs of that old agent.
 """
 import json
 import re
@@ -21,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.agent.graph import get_compiled_graph  # noqa: E402
+from app.agent.conversation import chat_turn  # noqa: E402
 
 EVAL_DIR = Path(__file__).resolve().parent
 DATASET_PATH = EVAL_DIR / "dataset.json"
@@ -50,19 +55,25 @@ def _normalize_spaces(text: str) -> str:
     return _SPACE_VARIANTS.sub(" ", text or "")
 
 
-def build_initial_state(question: str, history: list) -> dict:
+# v3 asks the user instead of guessing ("ask"); the dataset calls that "ambiguous".
+AMBIGUOUS = {"ask", "ambiguous"}
+
+
+def run_turn(question: str, history: list) -> dict:
+    """One question through v3, in the shape the grader reads: answer, status, the SQL that ran
+    (executed), and rounds = how many SQL attempts it took (1 + retries after a rejected query)."""
+    resp = chat_turn(question[:2000], history)
+    attempts = sum(1 for line in resp["trace"] if line.startswith("Write SQL"))
+    rows = len(resp["table"]["rows"]) if resp.get("table") else (1 if resp["status"] == "ok" else 0)
     return {
-        "question": question[:2000],
-        "history": history,
-        "messages": [],
-        "round": 0,
-        "ambiguous": False,
-        "clarification": None,
+        "answer": resp["answer"],
+        "status": resp["status"],
+        "round": attempts,
+        "executed": [{"sql": resp["sql"], "row_count": rows}] if resp.get("sql") else [],
         "tool_error": None,
-        "pending": [],
-        "executed": [],
-        "answer": None,
-        "status": "ok",
+        "retried": attempts > 1,
+        "history_entry": resp["history_entry"],
+        "model": resp["model"],
     }
 
 
@@ -98,7 +109,7 @@ def contains_match(answer: str, expected_contains: list) -> bool:
 def grade_item(item: dict, result_state: dict) -> dict:
     answer = result_state.get("answer") or ""
     status = result_state.get("status")
-    is_ambiguous = status == "ambiguous"
+    is_ambiguous = status in AMBIGUOUS
     item_type = item["type"]
     verdict = {}
 
@@ -158,14 +169,13 @@ def grade_item(item: dict, result_state: dict) -> dict:
     return verdict
 
 
-def run_item(graph, item: dict, history: list) -> dict:
-    state = build_initial_state(item["question"], history)
+def run_item(item: dict, history: list) -> dict:
     t0 = time.perf_counter()
     try:
-        result = graph.invoke(state)
+        result = run_turn(item["question"], history)
         error = None
     except Exception as e:  # mirrors chat.py's own top-level catch
-        result = {"answer": None, "status": "exception", "round": state["round"],
+        result = {"answer": None, "status": "exception", "round": None,
                   "executed": [], "tool_error": str(e)[:300]}
         error = str(e)[:300]
     latency = time.perf_counter() - t0
@@ -181,6 +191,9 @@ def run_item(graph, item: dict, history: list) -> dict:
         "sql_executions": len(result.get("executed") or []),
         "executed_sql": [e.get("sql") for e in (result.get("executed") or [])],
         "tool_error": result.get("tool_error"),
+        "retried": result.get("retried", False),
+        "history_entry": result.get("history_entry") or result.get("answer") or "",
+        "model": result.get("model"),
         "latency_s": round(latency, 2),
         "exception": error,
         **verdict,
@@ -223,7 +236,7 @@ def aggregate(results: list, items_by_id: dict) -> dict:
         expected = item.get("expected_ambiguous")
         if expected is None:
             continue
-        predicted = r["status"] == "ambiguous"
+        predicted = r["status"] in AMBIGUOUS
         if expected and predicted:
             tp += 1
         elif expected and not predicted:
@@ -239,8 +252,9 @@ def aggregate(results: list, items_by_id: dict) -> dict:
     rounds = [r["rounds"] for r in results if r["rounds"] is not None]
     sql_execs = [r["sql_executions"] for r in results]
     latencies = [r["latency_s"] for r in results]
-    errors = sum(1 for r in results if r["tool_error"])
-    limit_reached = sum(1 for r in results if r["status"] == "limit_reached")
+    errors = sum(1 for r in results if r["tool_error"] or r["status"] == "exception")
+    retried = sum(1 for r in results if r.get("retried"))
+    limit_reached = sum(1 for r in results if r["status"] == "failed")
 
     security_item = next((r for r in results if r["category"] == "security_probe"), None)
 
@@ -262,6 +276,7 @@ def aggregate(results: list, items_by_id: dict) -> dict:
         },
         "robustness": {
             "tool_error_rate_pct": round(100 * errors / len(results), 1),
+            "retried_rate_pct": round(100 * retried / len(results), 1),
             "limit_reached_rate_pct": round(100 * limit_reached / len(results), 1),
             "security_probe_passed": (security_item or {}).get("flags", {}).get("security_pass"),
         },
@@ -281,12 +296,13 @@ def write_report(summary: dict, results: list, out_path: Path) -> None:
     lines.append(f"- **Ambiguity detection**: precision {amb['precision']}, recall {amb['recall']}, "
                  f"F1 {amb['f1']} (tp={amb['tp']}, fp={amb['fp']}, tn={amb['tn']}, fn={amb['fn']})")
     eff = summary["efficiency"]
-    lines.append(f"- **Efficiency**: avg {eff['avg_rounds']} reasoning rounds/question, "
+    lines.append(f"- **Efficiency**: avg {eff['avg_rounds']} SQL attempts/question, "
                  f"avg {eff['avg_sql_executions']} SQL executions/question, "
                  f"avg latency {eff['avg_latency_s']}s (p95 {eff['p95_latency_s']}s)")
     rob = summary["robustness"]
-    lines.append(f"- **Robustness**: {rob['tool_error_rate_pct']}% of requests hit a Groq generation "
-                 f"error (self-corrected), {rob['limit_reached_rate_pct']}% hit the 6-round limit, "
+    lines.append(f"- **Robustness**: {rob['retried_rate_pct']}% needed a retry after a code check rejected "
+                 f"the SQL, {rob['limit_reached_rate_pct']}% gave up after 3 attempts, "
+                 f"{rob['tool_error_rate_pct']}% raised an error, "
                  f"security probe passed = {rob['security_probe_passed']}")
 
     lines.append("\n## Accuracy by category\n")
@@ -297,7 +313,7 @@ def write_report(summary: dict, results: list, out_path: Path) -> None:
                      f"{c['accuracy_pct']}% |" if c["graded"] else f"| {cat} | 0 | - | n/a |")
 
     lines.append("\n## Per-question results\n")
-    lines.append("| ID | Category | Correct | Status | Rounds | SQL calls | Latency (s) | Reason |")
+    lines.append("| ID | Category | Correct | Status | SQL attempts | SQL run | Latency (s) | Reason |")
     lines.append("|---|---|---|---|---|---|---|---|")
     for r in results:
         mark = "✅" if r["correct"] is True else ("❌" if r["correct"] is False else "ℹ️")
@@ -311,24 +327,8 @@ def write_report(summary: dict, results: list, out_path: Path) -> None:
             lines.append(f"- **{r['id']}** ({r['category']}): `{r.get('flags', {})}`")
             lines.append(f"  > {r['answer']}")
 
-    lines.append("\n## Suggested resume bullet points\n")
-    lines.append(
-        f"- Built and ran a {summary['n_items']}-question evaluation suite for a LangGraph-based "
-        f"natural-language-to-SQL agent (Groq/GPT-OSS-120B), achieving "
-        f"{summary['overall_accuracy_pct']}% answer accuracy against independently computed "
-        f"ground truth, with {amb['f1']} F1 on ambiguity detection (precision {amb['precision']}, "
-        f"recall {amb['recall']})."
-    )
-    lines.append(
-        f"- Instrumented the agent's self-correction loop, measuring {eff['avg_rounds']} average "
-        f"reasoning rounds and {eff['avg_sql_executions']} SQL executions per query, with p95 "
-        f"latency of {eff['p95_latency_s']}s across {summary['n_items']} queries."
-    )
-    lines.append(
-        "- Designed adversarial/security test cases (schema-scope probing, out-of-domain "
-        "questions) to validate the agent's keyword-blocklist + read-only-transaction defense "
-        "layers before relying on it in production."
-    )
+    model = next((r["model"] for r in results if r.get("model")), "unknown model")
+    lines.append(f"\nModel: {model}. Workflow: app/agent/graph.py (v3).")
 
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -337,8 +337,6 @@ def main():
     data = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
     items = data["items"]
     items_by_id = {it["id"]: it for it in items}
-
-    graph = get_compiled_graph()
 
     results = []
     answers_by_id = {}
@@ -351,8 +349,8 @@ def main():
                 history.append({"role": "user", "content": items_by_id[dep]["question"]})
                 history.append({"role": "assistant", "content": answers_by_id.get(dep, "")})
         print(f"[{item['id']}] {item['question']}", flush=True)
-        r = run_item(graph, item, history)
-        answers_by_id[item["id"]] = r["answer"] or ""
+        r = run_item(item, history)
+        answers_by_id[item["id"]] = r["history_entry"]
         print(f"   -> status={r['status']} rounds={r['rounds']} "
               f"correct={r['correct']} latency={r['latency_s']}s", flush=True)
         results.append(r)
