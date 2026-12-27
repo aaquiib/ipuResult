@@ -86,7 +86,10 @@ server/                     FastAPI backend — API, auth, DB access, PDF parsin
   The query, "Interpreted as" and how the question was handled are shown with
   every answer. Model: `OPENAI_API_KEY` (default `gpt-4.1-mini`, with a spend
   cap `LLM_SPEND_CAP_USD`) or `GROQ_API_KEY` in `server/.env`. Design notebook:
-  `server/notebooks/sql_agent_v3.ipynb`; tests: `server/tests/test_agent_*.py`
+  `server/notebooks/sql_agent_v3.ipynb`; tests: `server/tests/test_agent_*.py`;
+  evaluation: `server/eval/` (56 questions with gold answers from independent
+  SQL; latest run 91.7% accuracy on clear questions, 100% of 10 attack types
+  blocked, details in `server/eval/README.md`)
 
 ### Admin authentication
 
