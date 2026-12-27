@@ -60,3 +60,6 @@ presentation/*.ppt
 resume.md
 summary.md
 sql_readme.md
+
+# personal interview-prep PDF, not part of the shipped project
+interview_prep.pdf
