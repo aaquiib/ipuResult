@@ -40,9 +40,6 @@ EXAMPLES = [
      "WITH per_student AS (SELECT r.student_id, MIN(r.passed) AS passed_all FROM paper_results r "
      "JOIN students s ON s.student_id = r.student_id WHERE s.batch = 2023 GROUP BY r.student_id) "
      "SELECT ROUND(100 * AVG(passed_all), 2) AS pass_pct, COUNT(*) AS students FROM per_student"),
-    ("fail percentage, per attempt | batch 2023, semester 3",
-     "SELECT ROUND(100 * AVG(1 - r.passed), 2) AS fail_pct, COUNT(*) AS paper_attempts FROM paper_results r "
-     "JOIN students s ON s.student_id = r.student_id WHERE s.batch = 2023 AND r.semester = 3"),
     ("subjects with the lowest pass rate | N = 5, batch 2023",
      "SELECT r.paper, ROUND(100 * AVG(r.passed), 2) AS pass_pct, COUNT(*) AS students FROM paper_results r "
      "JOIN students s ON s.student_id = r.student_id WHERE s.batch = 2023 GROUP BY r.paper "
@@ -116,7 +113,7 @@ def extract_sql(reply):
     return (m.group(1) if m else reply).strip().rstrip(";")
 
 
-def sql_request(question, history, frame, scope, feedback="", doubtful=()):
+def sql_request(question, history, frame, scope, feedback=""):
     earlier = [m["content"] for m in history if m["role"] == "user"][-1:]
     lines = [f"Question: {question}"]
     if earlier:
@@ -126,9 +123,6 @@ def sql_request(question, history, frame, scope, feedback="", doubtful=()):
         lines.append("Pass basis: " + (
             "PER STUDENT: first MIN(passed) per student_id, then the % of students (like the per-student example)"
             if frame.pass_basis == "per_student" else "PER ATTEMPT: the % of paper_results rows with passed = 1"))
-    if doubtful:
-        lines.append(f"Check first: can the views' columns express {', '.join(repr(d) for d in doubtful)}? If not, reply "
-                     "NOT_AVAILABLE: <what is missing>. Never leave it out and never invent a rule for it.")
     return "\n".join(lines) + feedback
 
 

@@ -11,11 +11,10 @@ Code decides the order of steps; the LLM fills in exactly two of them:
 |--------------|------|--------------------------------------------------------------------------|
 | guard        | no   | empty / too long / control characters                                    |
 | understand   | yes  | intent + frame (values with quotes). Write requests, off-topic, help end |
-| check_frame  | no   | things the data lacks; evidence check of every value; CGPA/semester trap |
-| resolve      | no   | names to ids (or ask / not found); theory or lab; measure; cache lookup  |
+| check_frame  | no   | evidence check of every value (ask if unchecked) + CGPA/semester trap    |
+| resolve      | no   | names to ids (or ask / not found); cache lookup                          |
 | write_sql    | yes  | one query over the three views, or NOT_AVAILABLE                         |
-| validate     | no   | parser + agreement + maths checks; asks: missed values, measure, batch,  |
-|              |      | pass basis                                                               |
+| validate     | no   | parser + agreement + maths checks; typed-but-missed values; pass basis   |
 | execute      | no   | views + read-only run + tie probe + "N students" check                   |
 | check_result | no   | empty / impossible / cut off / scope warnings / named student missing    |
 | give_up      | no   | after 3 failed attempts                                                  |
@@ -30,19 +29,16 @@ from typing import Any, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agent import cache
-from app.agent.checks import (averages_results, basis_unclear, batch_unclear, check_sql, strip_display_rounding,
-                              validation_errors)
+from app.agent.checks import (basis_unclear, check_sql, strip_display_rounding, validation_errors)
 from app.agent.constants import MAX_ROWS
 from app.agent.frame import (BASIS_QUESTION, check_frame, confirm_question, frame_summary, llm_understand,
-                             meaning_trap, not_in_data, unmatched_mentions)
+                             meaning_trap, unmatched_mentions)
 from app.agent.llm import RateLimitError, SpendCapReached
 from app.agent.results import (count_columns, entity_split, fmt_value, impossible_values, is_empty_result,
                                limit_of, render, scope_warnings, semesters_with_data, small_rows_warning,
                                tie_limit)
-from app.agent.readers import compares_without_measure
-from app.agent.resolver import batches_with_students
 from app.agent.runner import run_readonly
-from app.agent.scope import adopt_mentions, describe, mention_question, refile_names, resolve_scope
+from app.agent.scope import adopt_mentions, describe, mention_question, resolve_scope
 from app.agent.sql_writer import extract_sql, llm_write_sql, sql_request
 from app.agent.views import wrap_with_views
 
@@ -56,10 +52,6 @@ HELP_TEXT = ("I answer questions about published GGSIPU B.Tech results, for exam
              "I can only read data, never change it.")
 RATE_LIMITED = "The model provider's rate limit was reached. Try again later."
 SPEND_CAP = "The assistant's model budget for this server is used up. Ask the administrator to raise it."
-DATA_HAS = ("It has CGPA, SGPA per semester, and grades, marks and pass/fail per paper, by batch, college, branch and "
-            "exam session.")
-MEASURE_QUESTION = ("Compare on what? Batches, colleges and branches can be compared by:",
-                    ["average CGPA", "average SGPA in semester 1", "pass percentage, per paper attempt"])
 
 
 class AgentState(TypedDict, total=False):
@@ -71,7 +63,6 @@ class AgentState(TypedDict, total=False):
     pending: Any
     unmatched: dict
     no_cache: bool
-    doubtful: list
     scope: dict
     interpreted: str
     cache_key: str
@@ -128,14 +119,7 @@ def make_understand(understand_fn):
 
 
 def check_frame_node(state):
-    missing, doubtful = not_in_data(state["frame"], state["question"])
-    if missing:
-        return finish(state, "not_available", f"The data has no information on: {', '.join(missing)}. {DATA_HAS}",
-                      f"Frame check: the question depends on something the data doesn't have ({', '.join(missing)}); "
-                      "saying so instead of dropping it")
     trace = list(state.get("trace", []))
-    if doubtful:
-        trace.append(f"Frame check: the LLM doubts the data has {doubtful}; the SQL step has to confirm it")
     frame, confirm, dropped = check_frame(state["frame"], state["question"], state.get("history", []), trace,
                                           previous=state.get("previous_frame"), pending=state.get("pending"))
     if confirm:
@@ -152,35 +136,30 @@ def check_frame_node(state):
     if unmatched:
         trace.append("Frame check: typed by the user but not in the frame: "
                      + ", ".join(f"{c} {sorted(v)}" for c, v in unmatched.items()) + " (checked against the SQL)")
-    return {"trace": trace, "frame": frame, "unmatched": unmatched, "doubtful": doubtful,
-            "no_cache": bool(dropped or doubtful)}
+    return {"trace": trace, "frame": frame, "unmatched": unmatched, "no_cache": bool(dropped)}
 
 
 def resolve_node(state):
     trace = list(state.get("trace", []))
-    frame = refile_names(state["frame"], trace)
+    frame = state["frame"]
     scope, stopped = resolve_scope(frame, trace)
     if stopped:
-        return {"trace": trace, "frame": frame, "interpreted": describe(frame), "result": stopped}
-    if not frame.measure_stated and compares_without_measure(state["question"]):
-        trace.append("Resolve: a comparison that doesn't say what to compare on; asking")
-        return {"trace": trace, "frame": frame, "scope": scope, "interpreted": describe(frame, scope),
-                "result": {"status": "ask", "answer": MEASURE_QUESTION[0], "options": MEASURE_QUESTION[1]}}
+        return {"trace": trace, "interpreted": describe(frame), "result": stopped}
     key = cache.cache_key(frame, scope)
     interpreted = describe(frame, scope)
     hit = cache.get(key) if not state.get("no_cache") and not state.get("unmatched") else None
     if hit:
         trace.append("CACHE HIT: same meaning + same data version, so the saved answer is returned (no SQL written)")
-        return {"trace": trace, "frame": frame, "scope": scope, "interpreted": interpreted, "cache_key": key,
+        return {"trace": trace, "scope": scope, "interpreted": interpreted, "cache_key": key,
                 "result": {**hit, "from_cache": True}}
-    return {"trace": trace, "frame": frame, "scope": scope, "interpreted": interpreted, "cache_key": key}
+    return {"trace": trace, "scope": scope, "interpreted": interpreted, "cache_key": key}
 
 
 def make_write_sql(write_sql_fn):
     def write_sql(state):
         attempt = state.get("attempts", 0) + 1
         request = sql_request(state["question"], state.get("history", []), state["frame"], state["scope"],
-                              state.get("feedback", ""), state.get("doubtful", ()))
+                              state.get("feedback", ""))
         try:
             reply = write_sql_fn(request)
         except RateLimitError:
@@ -228,16 +207,6 @@ def validate(state):
                             trap[0], trap[1], frame=frame)
         updates = {"frame": frame, "scope": scope, "unmatched": {}, "interpreted": describe(frame, scope),
                    "cache_key": cache.cache_key(frame, scope)}
-    if not frame.measure_stated and averages_results(tree):
-        return ask_from(state, lines + ["Validate: the SQL picked a measure the user never named; asking"],
-                        *MEASURE_QUESTION, **updates)
-    if batch_unclear(tree, frame, scope):
-        years = batches_with_students({"college_ids": [i for e in scope["colleges"] for i in e["ids"]],
-                                       "branch_ids": [i for e in scope["branches"] for i in e["ids"]]})
-        return ask_from(state, lines + ["Validate: the SQL ranks students of every batch together and the user "
-                                        "named none; asking"],
-                        "Which batch? Batches have finished different numbers of semesters, so ranking them "
-                        "together can mislead.", [f"{y} batch" for y in years[:7]] + ["all batches"], **updates)
     if basis_unclear(tree, frame, scope):
         return ask_from(state, lines + ["Validate: the SQL computes a pass rate over several papers and the user "
                                         "didn't say which kind; asking"], *BASIS_QUESTION, **updates)
@@ -308,11 +277,6 @@ def check_result_node(state):
         missing = [r for r in scope["roll_numbers"] if r not in shown]
         if missing:
             warnings.append(f"Nothing matched for roll number(s) {', '.join(missing)}, so they aren't in the result.")
-    if state.get("doubtful"):
-        warnings.append(f"Check the SQL: the data may not have {', '.join(repr(d) for d in state['doubtful'])}.")
-    if scope.get("mixed_paper"):
-        warnings.append(f"{scope['mixed_paper']} is both a theory paper and a 1-credit lab in the data, under the same "
-                        "name. Both are included here.")
     warnings += scope_warnings(frame, scope, state["tree"])
     return finish(state, "ok", None, "Result check: ok" + (f", {len(warnings)} warning(s)" if warnings else ""),
                   df=df, warnings=warnings, sql=sql, counts=count_columns(state["tree"]))

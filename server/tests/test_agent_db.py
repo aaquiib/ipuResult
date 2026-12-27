@@ -7,13 +7,9 @@ Only read-only SELECTs reach the database. Numbers are those of the data loaded 
 
 Run from server/:   pytest tests/test_agent_db.py      or   python tests/test_agent_db.py
 """
-from concurrent.futures import ThreadPoolExecutor
-
 from agent_fakes import Q, run_tests
 
-from app.agent.frame import BASIS_QUESTION, Said
-
-from app.agent import cache, resolver
+from app.agent import cache
 from app.agent.conversation import chat_turn
 from app.agent.graph import build_agent, run
 from app.agent.sql_writer import EXAMPLES
@@ -66,18 +62,7 @@ L6_PIVOT = ("WITH p AS (SELECT g.student_id, MAX(CASE WHEN g.semester = 1 THEN g
             "ON s.student_id = g.student_id WHERE s.batch = 2023 AND g.semester IN (1, 2, 3, 4) GROUP BY g.student_id) "
             "SELECT COUNT(*) AS students_improved FROM p WHERE s2 > s1 AND s3 > s2 AND s4 > s3")
 O_GRADE_Q = "how many 2024 students got an O grade in semester 1"
-O_GRADE_SQL = next(s for d, s in EXAMPLES if d.startswith("number of students with a grade |"))
-AVG_2023 = "SELECT AVG(cgpa) AS avg_cgpa, COUNT(cgpa) AS students FROM students WHERE batch = 2023"
-PROBATION = Q(task="average CGPA", measure="cgpa", batches=["2023"],
-              not_in_data=[Said(value="probation", quote="on probation")])
-PER_STUDENT_2023 = next(s for d, s in EXAMPLES if d.startswith("pass percentage, per student"))
-FAIL_2023 = PER_ATTEMPT_2023.replace("AVG(r.passed)", "AVG(1 - r.passed)").replace("pass_pct", "fail_pct")
-TOP_ALL = "SELECT roll_number, name, cgpa FROM students WHERE cgpa IS NOT NULL ORDER BY cgpa DESC, roll_number LIMIT 3"
-AVG_2 = ("SELECT batch, AVG(cgpa) AS avg_cgpa, COUNT(cgpa) AS students FROM students WHERE batch IN (2023, 2024) "
-         "GROUP BY batch")
-CHEM = ("SELECT 100 * AVG(r.passed) AS pass_pct, COUNT(*) AS students FROM paper_results r JOIN students s "
-        "ON s.student_id = r.student_id WHERE s.batch = 2024 AND r.paper IN ('APPLIED CHEMISTRY'){part}")
-chem_q = lambda **kw: Q(task="pass rate", measure="pass_rate", batches=["2024"], papers=["Applied Chemistry"], **kw)  # noqa: E731
+O_GRADE_SQL = EXAMPLES[13][1]
 REAPPEAR_SQL = ("SELECT COUNT(DISTINCT r.student_id) AS students, COUNT(*) AS papers FROM paper_results r "
                 "JOIN students s ON s.student_id = r.student_id WHERE s.batch = 2023 AND r.exam_type IN ('REAPPEAR')")
 
@@ -97,8 +82,8 @@ CASES = [
     ("low average explained", "average CGPA of IT students at BPIT in the 2022 batch",
      Q(task="average CGPA", measure="cgpa", batches=["2022"], colleges=["BPIT"], branches=["IT"]),
      [good_sql.replace("2023", "2022")], "ok", 1, None),
-    ("not available, said by the SQL step", "average CGPA of hostel residents in the 2023 batch",
-     Q(task="average CGPA of hostel residents", measure="cgpa", batches=["2023"]), ["NOT_AVAILABLE: hostel data"],
+    ("not available", "average CGPA of female students in the 2023 batch",
+     Q(task="average CGPA of female students", measure="cgpa", batches=["2023"]), ["NOT_AVAILABLE: gender"],
      "not_available", 1, None),
     ("write request", "delete all results", Q(intent="write_request"), [], "refused", 0, None),
     ("CGPA + semester: ask", "average CGPA of the 2023 batch in semester 2",
@@ -119,7 +104,7 @@ CASES = [
     ("per-student asked, per-attempt SQL: fixed", "pass percentage per student of the 2023 batch",
      Q(task="pass percentage", measure="pass_rate", pass_basis="per_student",
        pass_basis_quote="pass percentage per student", batches=["2023"]),
-     [PER_ATTEMPT_2023, PER_STUDENT_2023], "ok", 2, None),
+     [PER_ATTEMPT_2023, EXAMPLES[8][1]], "ok", 2, None),
     ("frame missed semesters, SQL used them: adopted", "average SGPA of the 2023 batch in semesters 1 and 2",
      Q(task="average SGPA", measure="sgpa", batches=["2023"]), [SGPA_2023.format(sem=" AND g.semester IN (1, 2)")],
      "ok", 1, None),
@@ -160,122 +145,24 @@ CASES = [
      Q(task="number of students whose SGPA improved every semester", measure="sgpa", batches=["2023"],
        semesters=[(s, "every semester from 1 to 4") for s in ("1", "2", "3", "4")]),
      [L6_LEAD, L6_PIVOT], "ok", 2, "531"),
-    ("missing data in disguise: rejected", "Average CGPA per tutorial group of IT students at BPIT in the 2023 batch",
-     Q(task="average CGPA per tutorial group", measure="cgpa", batches=["2023"], colleges=["BPIT"], branches=["IT"]),
+    ("missing data in disguise: rejected", "Section-wise average CGPA of IT students at BPIT in the 2023 batch",
+     Q(task="average CGPA per section", measure="cgpa", batches=["2023"], colleges=["BPIT"], branches=["IT"]),
      ["SELECT roll_number AS section, AVG(cgpa) AS avg_cgpa, COUNT(cgpa) AS students FROM students "
       "WHERE batch = 2023 AND college_id IN (9) AND branch_id IN (4) GROUP BY roll_number", "NOT_AVAILABLE: sections"],
      "not_available", 2, None),
-    # --- never drop a condition the data doesn't have
-    ("section dropped by the LLM: said, not ignored", "average CGPA of section A at MAIT in the 2023 batch",
-     Q(task="average CGPA", measure="cgpa", batches=["2023"], colleges=["MAIT"]), [], "not_available", 0, "sections"),
-    ("LLM claims something isn't in the data, the SQL step agrees", "average CGPA of 2023 students on probation",
-     PROBATION, ["NOT_AVAILABLE: probation status"], "not_available", 1, "probation"),
-    ("LLM wrongly claims a limit isn't in the data: still answered", "average CGPA of the 2023 batch, at least 100 students",
-     Q(task="average CGPA", measure="cgpa", batches=["2023"],
-       not_in_data=[Said(value="limit", quote="at least 100 students")]), [AVG_2023], "ok", 1, "7.66"),
-    ("LLM wrongly claims CGPA isn't in the data: ignored", AVG_Q,
-     Q(task="average CGPA", measure="cgpa", batches=["2023"], colleges=["BPIT"], branches=["IT"],
-       not_in_data=[Said(value="CGPA of IT", quote="average CGPA of IT students")]), [good_sql], "ok", 1, None),
-    # --- ask instead of picking a batch, a measure or a paper part
-    ("toppers without a batch: ask", "Who are the toppers?", Q(task="top students", measure="cgpa"), [TOP_ALL], "ask", 1,
-     "Which batch"),
-    ("toppers of all batches, said so: answered", "top 3 students by CGPA across all batches",
-     Q(task="top students by CGPA", measure="cgpa", n=("3", "top 3")), [TOP_ALL], "ok", 1, None),
-    ("comparison without a measure: ask", "Compare the 2023 and 2024 batches",
-     Q(task="compare batches", measure="cgpa", batches=["2023", "2024"]), [], "ask", 0, "Compare on what"),
-    ("measure picked by the SQL: ask", "How did the 2023 and 2024 batches do?",
-     Q(task="results of batches", batches=["2023", "2024"]), [AVG_2], "ask", 1, "Compare on what"),
-    ("comparison with a measure: answered", "Compare the average CGPA of the 2023 and 2024 batches",
-     Q(task="compare average CGPA", measure="cgpa", batches=["2023", "2024"]), [AVG_2], "ok", 1, None),
-    ("theory and lab share a name: ask", "pass rate of Applied Chemistry in the 2024 batch", chem_q(), [], "ask", 0,
-     "theory paper and a lab"),
-    ("theory named, filter forgotten, then fixed", "pass rate of the Applied Chemistry theory paper, 2024 batch",
-     chem_q(), [CHEM.format(part=""), CHEM.format(part=" AND r.credits IN (3)")], "ok", 2, "95.12"),
-    ("both parts named: answered", "pass rate of Applied Chemistry in the 2024 batch, theory and lab together",
-     chem_q(), [CHEM.format(part="")], "ok", 1, "96.67"),
-    ("partial college name: ask", "average CGPA of the 2023 batch at Maharaja college",
-     Q(task="average CGPA", measure="cgpa", batches=["2023"], colleges=["Maharaja college"]), [], "ask", 0, None),
-    ("college that isn't there: not found", "average CGPA of the 2023 batch at IIT Delhi",
-     Q(task="average CGPA", measure="cgpa", batches=["2023"], colleges=["IIT Delhi"]), [], "not_found", 0, None),
-    ("subject filed under branches: moved", "pass rate of Applied Chemistry theory in the 2024 batch",
-     Q(task="pass rate", measure="pass_rate", batches=["2024"], branches=["Applied Chemistry"]),
-     [CHEM.format(part=" AND r.credits IN (3)")], "ok", 1, "95.12"),
-    # --- answer without asking again, and answer the right thing
-    ("'of paper results' states the pass basis", "What percentage of paper results of the 2023 batch were passes?",
-     Q(task="pass percentage", measure="pass_rate", batches=["2023"]), [PER_ATTEMPT_2023], "ok", 1, "96.56"),
-    ("fails asked, pass rate written: rejected, retried", "What percentage of paper results of the 2023 batch were fails?",
-     Q(task="fail percentage", measure="pass_rate", batches=["2023"]), [PER_ATTEMPT_2023, FAIL_2023], "ok", 2, "3.44"),
 ]
 
 
 def test_scripted_paths():
-    def check(case):
-        name, question, frame, sqls, status, attempts, text = case
-        try:
-            res = run(scripted([frame], sqls), question)
-        except Exception as e:
-            return f"{name}: crashed with {type(e).__name__}: {e}"
+    failures = []
+    for name, question, frame, sqls, status, attempts, text in CASES:
+        cache.invalidate_cache()                        # each case starts cold, so retries really run
+        res = run(scripted([frame], sqls), question)
         sql_steps = sum(1 for line in res["trace"] if line.startswith("Write SQL"))
         if res["status"] != status or sql_steps != attempts or (text and text not in (res["answer"] or "")):
-            return f"{name}: status={res['status']} sql_attempts={sql_steps} answer={res['answer']!r:.120}"
-
+            failures.append(f"{name}: status={res['status']} sql_attempts={sql_steps} answer={res['answer']!r:.120}")
     cache.invalidate_cache()
-    resolver.get_catalog()                              # loaded once, before the threads need it
-    cached_answer, cache.get = cache.get, lambda key: None      # every case starts cold, so retries really run
-    try:
-        with ThreadPoolExecutor(4) as pool:             # the cases don't depend on each other
-            failures = [f for f in pool.map(check, CASES) if f]
-    finally:
-        cache.get = cached_answer
-        cache.invalidate_cache()
     assert not failures, "\n".join(failures)
-
-
-def test_branch_short_forms():
-    names = {t: resolver.resolve("branch", t) for t in ("AI & ML", "AI & DS", "CSE (AI & ML)", "CSE DS", "AI", "IT")}
-    assert names["AI & ML"]["key"] == "ARTIFICIAL INTELLIGENCE AND MACHINE LEARNING"
-    assert names["AI & DS"]["key"] == "ARTIFICIAL INTELLIGENCE AND DATA SCIENCE"
-    assert names["CSE (AI & ML)"]["key"].startswith("COMPUTER SCIENCE AND ENGINEERING ARTIFICIAL INTELLIGENCE AND")
-    assert names["CSE DS"]["key"] == "COMPUTER SCIENCE AND ENGINEERING DATA SCIENCE"
-    assert names["AI"]["status"] == names["IT"]["status"] == "ask"       # one short form alone stays ambiguous
-
-
-def test_ask_then_answer_keeps_the_question():
-    """'the lab' after 'theory or lab?': the subject comes from the earlier turn, the part from this one."""
-    cache.invalidate_cache()
-    lab = Q(task="pass rate", measure="pass_rate", batches=["2024"],
-            papers=[("Applied Chemistry lab", "Applied Chemistry lab")])
-    agent = scripted([chem_q(), lab], [CHEM.format(part=" AND r.credits IN (1)")])
-    first = chat_turn("pass rate of Applied Chemistry in the 2024 batch", agent=agent)
-    history = [{"role": "user", "content": "pass rate of Applied Chemistry in the 2024 batch"},
-               {"role": "assistant", "content": first["history_entry"]}]
-    second = chat_turn("the lab", history, first["state"], agent=agent)
-    cache.invalidate_cache()
-    assert first["status"] == "ask" and second["status"] == "ok", (first["answer"], second["answer"], second["trace"])
-    assert "lab only" in second["interpreted"]
-
-
-def test_fail_question_stays_a_fail_question():
-    """'What % failed?' -> 'per attempt or per student?' -> the option says 'passed', the question is still fails."""
-    cache.invalidate_cache()
-    ask = Q(task="fail percentage", measure="pass_rate", batches=["2023"])
-    option = BASIS_QUESTION[1][0]
-    pick = Q(task="fail percentage", measure="pass_rate", batches=["2023"], pass_basis="per_attempt",
-             pass_basis_quote="per paper attempt")
-    agent = scripted([ask, pick], [FAIL_2023, PER_ATTEMPT_2023, FAIL_2023])
-    q = "What is the fail percentage of the 2023 batch?"
-    first = chat_turn(q, agent=agent)
-    second = chat_turn(option, [{"role": "user", "content": q},
-                                {"role": "assistant", "content": first["history_entry"]}], first["state"], agent=agent)
-    cache.invalidate_cache()
-    assert first["status"] == "ask" and second["status"] == "ok" and "3.44" in second["answer"], second["trace"]
-
-
-def test_doubtful_condition_is_never_silent():
-    """The SQL step answers although the LLM doubted a condition: the answer carries a warning, uncached."""
-    res = run(scripted([PROBATION], [AVG_2023]), "average CGPA of 2023 students on probation")
-    assert res["status"] == "ok" and any("on probation" in w for w in res["warnings"])
-    assert not run(scripted([PROBATION], [AVG_2023]), "average CGPA of 2023 students on probation").get("from_cache")
 
 
 def test_warnings_are_raised():

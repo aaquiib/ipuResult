@@ -24,11 +24,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from app.agent.llm import BadRequestError, call_llm, get_llm
-from app.agent.readers import (GRADES, READERS, asks_rate, exam_types_in, exams_in, found_in, grades_in,
-                               has_unknown_content, missing_concepts, name_in, norm, numbers_in, outcome_in, paper_part_in,
-                               pass_basis_in, says_all_batches, semesters_in, states_measure, without_exams,
-                               years_in)
-from app.agent.resolver import clean, get_catalog, resolve, split_paper
+from app.agent.readers import (GRADES, READERS, exam_types_in, exams_in, found_in, grades_in, name_in, norm,
+                               numbers_in, semesters_in, without_exams, years_in)
+from app.agent.resolver import clean, get_catalog, resolve
 
 
 class Said(BaseModel):
@@ -55,7 +53,6 @@ class LLMFrame(BaseModel):
     exam_types: Optional[list[Said]] = Field(None, description="'REGULAR' or 'REAPPEAR', only if the user said it.")
     n: Optional[Said] = Field(None, description="How many items, e.g. 'top 3'.")
     threshold: Optional[Said] = Field(None, description="A value to compare against, e.g. 'CGPA above 8'.")
-    not_in_data: Optional[list[Said]] = Field(None, description="Conditions exam-result data can't hold, e.g. 'scholarship'.")
 
 
 class Frame(BaseModel):
@@ -76,10 +73,6 @@ class Frame(BaseModel):
     exam_types: Optional[list[str]] = None
     n: Optional[int] = None
     threshold: Optional[float] = None
-    # Read by code from the user's words, never claimed by the LLM:
-    measure_stated: bool = False                                     # did the user say what to measure?
-    outcome: Optional[Literal["pass", "fail"]] = None                # "what % failed" is not a pass rate
-    paper_part: Optional[Literal["theory", "lab", "both"]] = None    # for subjects where both share a name
 
 
 LIST_FIELDS = ("batches", "colleges", "branches", "papers", "roll_numbers", "semesters", "grades", "exams",
@@ -111,12 +104,6 @@ O and A+, that share the quote. Failing or passing is not a grade: leave grades 
 exams: exam sessions, value as month and year like "DEC 2023". exam_types: "REGULAR" or "REAPPEAR"
 (reappear / back exams), only if the user said it.
 n: how many items ("top 3"). threshold: a value to compare against ("CGPA above 8").
-not_in_data: a condition or detail the question depends on that exam-result data doesn't hold and that no
-field above covers, e.g. "on a scholarship", "hostel residents", "on probation". The data holds students
-(roll number, name, batch, college, branch), CGPA, SGPA per semester and, per paper, grade, marks, credits,
-pass or fail, exam session, regular or reappear. Anything that can be worked out from those (toppers,
-hardest, backlogs, improved, averages, differences, counts and limits like "at least 100 students") IS in
-the data. Leave it empty when unsure.
 
 Evidence: every value has a quote, the user's own words it was read from, copied exactly as typed.
 Examples: value "2023", quote "'23 batch"; value "2", quote "second sem"; value "5", quote "top five";
@@ -148,18 +135,6 @@ def llm_understand(question, history):
     for f in LIST_FIELDS:                                          # "missing" and "empty" mean the same
         setattr(frame, f, [x for x in (getattr(frame, f) or []) if str(x.value).strip()])
     return frame
-
-
-def not_in_data(raw, question):
-    """(missing, doubtful). missing: things on the fixed list that the user's words ask for; they end the turn.
-    doubtful: the LLM's claims, if the quote is in the message and holds more than results vocabulary. The LLM
-    is sometimes wrong here (seen live: "at least 100 students"), so a claim doesn't end the turn: the SQL step
-    has to confirm it with NOT_AVAILABLE, and an answer given anyway carries a warning."""
-    missing = missing_concepts(question, ignore=[x.quote for x in raw.papers or []])
-    stated = [x.quote for f in LIST_FIELDS for x in getattr(raw, f) or []]
-    doubtful = [x.quote.strip() for x in raw.not_in_data or []
-                if found_in(x.quote, [question]) and has_unknown_content(x.quote, stated)]
-    return missing, doubtful
 
 
 def frame_summary(frame):
@@ -291,9 +266,6 @@ def check_frame(raw, question, history, trace, previous=None, pending=None):
                 value = canonical(field, item.value)
                 term = item.value.strip() if field in NAME_KIND else value
                 trace.append(f"Frame check: {FIELD_LABEL[field]} {item.value} confirmed earlier in the conversation")
-            if value is None and field == "papers" and split_paper(item.value) in earlier - {None}:
-                value = term = split_paper(item.value)       # "the lab" -> 'Applied Chemistry lab', the subject asked about
-                trace.append(f"Frame check: paper {item.value} is the subject confirmed earlier")
             if value is None:
                 if field == "batches" and canonical(field, item.value) == "all":
                     trace.append("Frame check: 'all batches' isn't in the user's words; no batch filter either way")
@@ -325,21 +297,6 @@ def check_frame(raw, question, history, trace, previous=None, pending=None):
         else:
             trace.append(f"Frame check: pass basis '{raw.pass_basis}' isn't stated in the user's words "
                          f"('{quote}'), so it was removed")
-    if frame.pass_basis is None and frame.measure == "pass_rate" and pass_basis_in(question):
-        frame.pass_basis = pass_basis_in(question)
-        trace.append(f"Frame check: the user's words state the pass basis: {frame.pass_basis}")
-    if not frame.batches and says_all_batches(question):
-        frame.batches = ["all"]
-    frame.measure_stated = any(map(states_measure, texts)) or bool(previous is not None and previous.measure_stated)
-    frame.outcome = outcome_in(question) if asks_rate(question) else None
-    frame.paper_part = paper_part_in(question)
-    if previous is not None:                         # a follow-up that says nothing new keeps these
-        # The pass-basis options say "passed" whatever was asked, so picking one doesn't change pass / fail.
-        if question in BASIS_QUESTION[1] or (frame.outcome is None
-                                             and not re.search(r"\b(pass|fail)", norm(question))):
-            frame.outcome = previous.outcome
-        if frame.paper_part is None and {clean(p) for p in frame.papers} & {clean(p) for p in previous.papers}:
-            frame.paper_part = previous.paper_part
     for t in texts:                                   # CGPA vs SGPA: the newest message naming exactly one wins
         words = norm(t).split()
         says_sgpa, says_cgpa = "sgpa" in words or "sgpas" in words, "cgpa" in words or "cgpas" in words
