@@ -87,8 +87,8 @@ server/                     FastAPI backend — API, auth, DB access, PDF parsin
   every answer. Model: `OPENAI_API_KEY` (default `gpt-4.1-mini`, with a spend
   cap `LLM_SPEND_CAP_USD`) or `GROQ_API_KEY` in `server/.env`. Tests:
   `server/tests/test_agent_*.py`; evaluation: `server/eval/` (56 questions with gold answers from independent
-  SQL; latest run 91.7% accuracy on clear questions, 100% of 10 attack types
-  blocked, details in `server/eval/README.md`)
+  SQL; latest run: every question handled correctly, all 10 attack types blocked;
+  how to read that number is in `server/eval/README.md`)
 
 ### Admin authentication
 

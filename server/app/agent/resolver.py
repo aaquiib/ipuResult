@@ -47,6 +47,11 @@ BRANCH_ALIASES = {
     "ME": "MECHANICAL", "CIVIL": "CIVIL ENGINEERING", "AI": "ARTIFICIAL INTELLIGENCE",
     "AIML": "ARTIFICIAL INTELLIGENCE AND MACHINE LEARNING", "AIDS": "ARTIFICIAL INTELLIGENCE AND DATA SCIENCE",
 }
+# Several short forms together spell out one full name: "AI & ML", "CSE (AI & ML)", "CSE DS". One alone
+# ("AI", "IT") can still mean several branches, so it goes through BRANCH_ALIASES.
+BRANCH_WORDS = {"CSE": "COMPUTER SCIENCE AND ENGINEERING", "CS": "COMPUTER SCIENCE", "AI": "ARTIFICIAL INTELLIGENCE",
+                "ML": "MACHINE LEARNING", "DS": "DATA SCIENCE", "IT": "INFORMATION TECHNOLOGY",
+                "ECE": "ELECTRONICS AND COMMUNICATIONS ENGINEERING", "IOT": "INTERNET OF THINGS"}
 PLURAL = {"college": "colleges", "branch": "branches", "paper": "papers"}
 
 
@@ -68,6 +73,7 @@ class Catalog:
     batches: pd.DataFrame
     exams: list
     batch_years: set
+    split_papers: dict        # subject -> {"theory": credits, "lab": credits}, when both share one name
     loaded_at: float
 
     @property
@@ -81,8 +87,19 @@ class Catalog:
         }
 
 
+def find_split_papers(papers):
+    """Subjects whose 1-credit lab is stored under the same name as the 3 or 4-credit theory paper."""
+    out = {}
+    for key, credits in papers.groupby("key")["credits"]:
+        cr = {int(c) for c in credits.dropna()}
+        theory, lab = sorted(c for c in cr if c >= 3), sorted(c for c in cr if c == 1)
+        if key and theory and lab:
+            out[key] = {"theory": theory, "lab": lab}
+    return out
+
+
 def _load_catalog():
-    paper_codes = run_readonly("SELECT code, name FROM `Paper`", max_rows=20_000)
+    paper_codes = run_readonly("SELECT code, name, credits FROM `Paper`", max_rows=20_000)
     paper_codes["key"] = paper_codes["name"].map(clean)
     batches = run_readonly("SELECT id, year FROM `Batch` ORDER BY year", max_rows=1000)
     batches["year"] = batches["year"].astype(str)
@@ -90,7 +107,8 @@ def _load_catalog():
                    .dropna(), key=lambda e: (e.split()[1], MONTHS.index(e.split()[0])))
     return Catalog(colleges=load_groups("College"), branches=load_groups("Branch"), papers=load_groups("Paper"),
                    paper_codes=paper_codes, batches=batches, exams=exams,
-                   batch_years=set(batches["year"]), loaded_at=time.time())
+                   batch_years=set(batches["year"]), split_papers=find_split_papers(paper_codes),
+                   loaded_at=time.time())
 
 
 _catalog = None
@@ -131,12 +149,48 @@ def has_students(column, ids, scope):
                             params).empty
 
 
+def batches_with_students(scope):
+    """Batch years (newest first) that have students with a CGPA in this scope."""
+    where, params = student_filter(scope)
+    df = run_readonly(f"SELECT DISTINCT b.year AS year FROM `Student` s JOIN `Batch` b ON b.id = s.`batchId` "
+                      f"WHERE s.cgpa IS NOT NULL AND {where}", params)
+    return sorted((str(y) for y in df["year"]), reverse=True)
+
+
+def split_paper(term):
+    """The subject (a key of split_papers) this term names, with or without 'theory' / 'lab', else None."""
+    key = re.sub(r"\b(THEORY|LABS?|LABORATORY|PRACTICALS?|PAPER|SUBJECT)\b", " ", clean(term))
+    key = re.sub(r"\s+", " ", key).strip()
+    return key if key in get_catalog().split_papers else None
+
+
+def paper_rows_in_scope(keys, scope):
+    """[(subject, credits)] that have results for the students in scope."""
+    cat = get_catalog()
+    ids = [i for k in keys for ids in cat.papers.loc[cat.papers["key"] == k, "ids"] for i in ids]
+    where, params = student_filter(scope)
+    params["papers"] = ids
+    df = run_readonly(f"SELECT DISTINCT p.name, p.credits FROM `Paper` p WHERE p.id IN :papers AND EXISTS (SELECT 1 FROM "
+                      f"`StudentResult` sr JOIN `Student` s ON s.id = sr.`studentId` WHERE sr.`paperId` = p.id "
+                      f"AND {where})", params)
+    return sorted({(clean(r["name"]), int(r["credits"] or 0)) for _, r in df.iterrows()})
+
+
 def find_candidates(term, kind):
     src = get_catalog().sources[kind]
     groups = src["groups"]
     key, exact_allowed = clean(term), True
     key = re.sub(r"\b(BRANCH|STUDENTS?|DEPARTMENT|DEPT|PAPER|SUBJECT)\b", " ", key)
     key = re.sub(r"\s+", " ", key).strip()
+    if kind == "branch" and key not in src["aliases"]:
+        words = [w for w in key.split() if w != "AND"]
+        if len(words) > 1 and any(w in BRANCH_WORDS for w in words):     # AI & ML -> the full name
+            full = " ".join(BRANCH_WORDS.get(w, w) for w in key.split())
+            if (groups["key"] == full).any():
+                key = full
+            elif "AI" in words and words[-1] in ("ML", "DS"):            # "CSE AI ML": the AND was left out
+                full = " ".join(BRANCH_WORDS.get(w, w) for w in words[:-1] + ["AND", words[-1]])
+                key = full if (groups["key"] == full).any() else key
     if key in src["aliases"]:
         key, exact_allowed = src["aliases"][key], src["alias_is_exact"]
     if exact_allowed:
@@ -147,7 +201,18 @@ def find_candidates(term, kind):
     if not hit.empty:
         return hit, "name contains the words"
     close = difflib.get_close_matches(key, groups["key"].tolist(), n=3, cutoff=0.85)
-    return groups[groups["key"].isin(close)], "similar spelling"
+    hit = groups[groups["key"].isin(close)]
+    if hit.empty and kind == "college":                            # "Maharaja college", "Maharaja institute"
+        words = [w for w in key.split() if w not in ("COLLEGE", "COLLEGES", "THE")]
+        if words and words != key.split():
+            hit = groups[groups["key"].str.contains(rf"\b{re.escape(' '.join(words))}\b", regex=True)]
+        if hit.empty and len(words) > 1:
+            hit = groups[[set(words) <= set(k.split()) for k in groups["key"]]]
+        return hit, PARTIAL
+    return hit, "similar spelling"
+
+
+PARTIAL = "part of the name"        # weak match: always asked about, even with a single candidate
 
 
 def resolve(kind, term, scope=None):
@@ -171,6 +236,9 @@ def resolve(kind, term, scope=None):
         with_data = cands[[has_students(src["column"], ids, scope) for ids in cands["ids"]]]
         if not with_data.empty:
             cands, how = with_data, how + ", then kept the ones with students in scope"
+    if how.startswith(PARTIAL):
+        return {"status": "ask", "message": f"I don't have a {kind} called exactly '{term}'. Which one did you mean?",
+                "options": cands["key"].tolist()[:8]}
     if len(cands) == 1:
         row = cands.iloc[0]
         return {"status": "ok", "ids": row["ids"], "name": row["name"], "key": row["key"], "how": how}

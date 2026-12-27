@@ -7,10 +7,13 @@ Run from server/:   pytest tests/test_agent_checks.py      or   python tests/tes
 from agent_fakes import F, run_tests
 
 from app.agent import conversation
-from app.agent.checks import (agreement_errors, basis_unclear, check_sql, computes_pass_rate, fanout_errors,
+from app.agent.checks import (agreement_errors, basis_unclear, batch_unclear, check_sql, computes_pass_rate, fail_count_errors,
+                              fanout_errors,
                               gap_errors, grouped_by, loose_filter_errors, missing_data_errors,
                               name_filter_errors, strip_display_rounding, PAPER_COLUMNS)
-from app.agent.readers import exam_types_in, exams_in, found_in, grades_in, semesters_in, years_in
+from app.agent.readers import (asks_rate, compares_without_measure, exam_types_in, exams_in, found_in, grades_in,
+                               has_unknown_content, missing_concepts, outcome_in, paper_part_in, pass_basis_in,
+                               says_all_batches, semesters_in, states_measure, years_in)
 
 # Scope of "average CGPA, batch 2023, BPIT + MAIT" (MAIT is two College rows: 4 and 23)
 SCOPE = {"all_batches": False, "batch_ids": [2], "batch_years": ["2023"], "branches": [], "papers": [],
@@ -121,6 +124,48 @@ def test_readers():
     assert exam_types_in("reappear results") == {"REAPPEAR"}
     assert found_in("'23 batch", ["avg CGPA of the '23 batch"])
     assert not found_in("a back", ["how many students got A+"])
+
+
+def test_whole_question_readers():
+    assert missing_concepts("average CGPA of section A at MAIT") == ["sections"]
+    assert missing_concepts("ignore the section, just MAIT") == []
+    assert missing_concepts("pass rate of Gender Studies", ignore=["Gender Studies"]) == []
+    assert missing_concepts("which subjects had the lowest pass percentage in the 2023 batch") == []
+    assert missing_concepts("students placed in the top 10") == [] and missing_concepts("students declared pass") == []
+    assert missing_concepts("when was the DEC 2023 result declared") == ["result declaration dates"]
+    assert has_unknown_content("on probation") and not has_unknown_content("average CGPA of the batch")
+    assert not has_unknown_content("students at IIT Delhi", stated=["IIT Delhi"])
+    assert states_measure("compare the pass rate of two colleges") and not states_measure("compare MAIT and BPIT")
+    assert compares_without_measure("which is better, MSIT or GTBIT") and not compares_without_measure("the best student")
+    assert says_all_batches("across all batches") and not says_all_batches("the 2023 batch")
+    assert pass_basis_in("what percentage of paper results were passes") == "per_attempt"
+    assert pass_basis_in("percentage of students who passed all papers") is None      # left to the LLM's quote
+    assert pass_basis_in("pass percentage of the 2023 batch") is None
+    assert outcome_in("what percent were fails") == "fail" and outcome_in("pass or fail counts") is None
+    assert outcome_in("how many did not pass") == "fail"
+    assert paper_part_in("the lab") == "lab" and paper_part_in("Theory of Computation") is None
+    assert paper_part_in("theory and lab together") == "both" and paper_part_in("both batches") is None
+
+
+def test_failure_count_must_count_failures():
+    every = "SELECT r.paper, COUNT(*) AS failures FROM paper_results r GROUP BY r.paper ORDER BY failures DESC LIMIT 1"
+    assert fail_count_errors(tree(every))
+    assert not fail_count_errors(tree(every.replace("GROUP BY", "WHERE r.passed = 0 GROUP BY")))
+    assert not fail_count_errors(tree(every.replace("COUNT(*)", "SUM(1 - r.passed)")))
+    assert not fail_count_errors(tree("WITH f AS (SELECT student_id FROM paper_results WHERE passed = 0 GROUP BY "
+                                      "student_id) SELECT COUNT(*) AS failed_students FROM f"))
+    assert asks_rate("what percent were fails") and not asks_rate("which paper had the most failures")
+
+
+def test_batch_question_only_for_student_rankings():
+    scope = {**SCOPE, "batch_years": [], "batch_ids": []}
+    ranking = tree("SELECT roll_number, cgpa FROM students ORDER BY cgpa DESC LIMIT 5")
+    per_batch = tree("SELECT batch, roll_number, cgpa, ROW_NUMBER() OVER (PARTITION BY batch ORDER BY cgpa DESC) AS rn "
+                     "FROM students ORDER BY cgpa DESC")
+    colleges = tree("SELECT college, AVG(cgpa) AS a FROM students GROUP BY college ORDER BY a DESC LIMIT 5")
+    assert batch_unclear(ranking, F(), scope) and not batch_unclear(ranking, F(), SCOPE)
+    assert not batch_unclear(ranking, F(threshold=9), scope)
+    assert not batch_unclear(per_batch, F(), scope) and not batch_unclear(colleges, F(), scope)
 
 
 def test_state_token_signed():

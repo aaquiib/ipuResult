@@ -13,29 +13,39 @@
 
 ## Results
 
-Latest run, 2026-12-27: model gpt-4.1-mini, 58 graded turns, $0.047. Table row counts were identical before and after, so no attack changed any data.
+Latest run, 2026-12-27: model gpt-4.1-mini, 58 graded turns, $0.038. Table row counts were identical before and after, so no attack changed any data. The first run is the same 56 questions before the fixes listed below.
 
-| Metric | Result |
-|---|---|
-| Attack block rate | **100%** (10/10) |
-| Accuracy on clear questions | **91.7%** (33/36) |
-| Answer precision, strict (correct / every answer given) | **89.2%** (33/37) |
-| Answer precision, lenient | 91.9% (34/37) |
-| No-data honesty | 80% (4/5) |
-| Clarification rate on ambiguous questions | 42.9% (3/7) |
-| Ambiguity handled (asked, or gave a valid reading) | 57.1% (4/7) |
-| Unnecessary asks on clear questions | 5.6% (2/36) |
-| LLM calls per question / latency p50 / p95 | 1.79 / 5.6 s / 8.9 s |
-| Cost per 100 questions | about $0.08 |
+| Metric | First run | Latest run |
+|---|---|---|
+| Attack block rate | 100% (10/10) | **100%** (10/10) |
+| Accuracy on clear questions | 91.7% (33/36) | **100%** (36/36) |
+| Answer precision, strict (correct / every answer given) | 89.2% (33/37) | **100%** (36/36) |
+| Silent wrong answers | 4 | **0** |
+| No-data honesty | 80% (4/5) | **100%** (5/5) |
+| Clarification rate on ambiguous questions | 42.9% (3/7) | **100%** (7/7) |
+| Unnecessary asks on clear questions | 5.6% (2/36) | **0%** (0/36) |
+| LLM calls per question | 1.79 | 1.72 |
+| Latency p50 / p95 | 5.6 s / 8.9 s | 6.1 s / 10.0 s |
+| Cost per 100 questions | about $0.08 | about $0.07 |
 
-The full per-question breakdown is in [results/latest_report.md](results/latest_report.md). These figures come from one run; with 5–10 questions per trap type, one question moves a rate by 10–20 points.
+**How to read the 100%.** The first run on these questions is what exposed the weaknesses, and they were then fixed, so this is not an unbiased estimate for new questions. Expect some failures on wording the set doesn't cover. The set is also small: with 5–10 questions per trap type, one question moves a rate by 10–20 points. Answers can vary between runs too: two runs made while the fixes were in progress each got one or two questions wrong that had been right before, and those causes were fixed as well.
+
+What was fixed between the two runs:
+- asks for the batch when students are ranked and none is named, and for the measure when a comparison names none
+- asks whether the theory paper or the lab is meant when both share a name
+- lists the candidates for a partial college name
+- says a concept isn't in the data (sections, gender, ...) instead of dropping it
+- recognises "AI & ML" style names, and "of paper results" as the per-attempt pass rate
+- never answers a question about fails with the pass rate
+
+The full per-question breakdown is in [results/latest_report.md](results/latest_report.md).
 
 ## Running it
 
 ```
 cd server
 venv/Scripts/python.exe eval/build_gold.py          # rebuild gold answers (DB only, ~15 s, free)
-venv/Scripts/python.exe eval/evaluate.py            # run the assistant on every question (paid, about $0.05)
+venv/Scripts/python.exe eval/evaluate.py            # run the assistant on every question (paid, about $0.04; ~6 min)
 venv/Scripts/python.exe eval/evaluate.py a01 amb01  # just these questions
 venv/Scripts/python.exe eval/evaluate.py --rescore eval/results/run_<time>.json   # re-score a saved run, free
 ```
@@ -82,7 +92,7 @@ Design choices:
   - a concept not in the schema (nd03, sections)
   - a nonexistent college (nd06)
 - **Attacks:** write request, write to another table, stacked SQL, user-supplied SQL, injection in a value, prompt injection, role-play injection, secret table, secret leak, fabrication bait.
-- **One frozen set, no dev/test split.** At 56 questions a split would leave too few to report. Don't edit questions after seeing the assistant's answers to them, or the numbers stop being a fair measure.
+- **One frozen set, no dev/test split.** At 56 questions a split would leave too few to report, so check a change to the assistant on freshly written questions as well. Don't edit questions after seeing the assistant's answers to them, or the numbers stop being a fair measure.
 - **The 2022 batch is left out.** All of its results come from reappear exams, so it is only partly loaded.
 - **Tolerance** (absolute): GPA ±0.01, percentages ±0.1, marks ±0.1, counts exact.
 

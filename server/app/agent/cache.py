@@ -44,7 +44,8 @@ def cache_key(frame, scope):
     words = [TASK_SYNONYMS.get(w, w) for w in re.findall(r"[a-z%]+", (frame.task or "").lower())]
     meaning = {"task": " ".join(w for w in words if w not in ("the", "of", "a", "an", "by", "in", "for")),
                "measure": frame.measure, "pass_basis": frame.pass_basis, "n": frame.n,
-               "threshold": frame.threshold, "filters": {k: sorted(v) for k, v in expected_filters(scope).items()},
+               "threshold": frame.threshold, "outcome": frame.outcome, "measure_stated": frame.measure_stated,
+               "all_batches": scope["all_batches"], "filters": {k: sorted(v) for k, v in expected_filters(scope).items()},
                "data": data_version()}
     return json.dumps(meaning, sort_keys=True, default=str)
 

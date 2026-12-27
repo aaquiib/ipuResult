@@ -12,7 +12,25 @@ These filters are the contract between the frame (shown to the user as
 "Interpreted as") and the SQL; the validate step enforces it.
 """
 from app.agent.checks import expected_filters, sql_filters
-from app.agent.resolver import PLURAL, get_catalog, resolve, resolve_batch, resolve_rolls
+from app.agent.resolver import (PLURAL, get_catalog, paper_rows_in_scope, resolve, resolve_batch, resolve_rolls,
+                                split_paper)
+
+
+def refile_names(frame, trace):
+    """Seen live: the LLM filed the subject 'Engineering Mechanics' under branches. A name that isn't a branch
+    but is exactly a subject (or the other way round) moves to the right field."""
+    moved = {"branches": list(frame.branches), "papers": list(frame.papers)}
+    for field, kind, other_field, other in (("branches", "branch", "papers", "paper"),
+                                            ("papers", "paper", "branches", "branch")):
+        for term in getattr(frame, field):
+            if resolve(kind, term)["status"] != "not_found":
+                continue
+            hit = resolve(other, term)
+            if hit["status"] == "ok" and hit["how"] in ("exact name", "paper code"):
+                moved[field].remove(term)
+                moved[other_field].append(term)
+                trace.append(f"Resolve: '{term}' isn't a {kind}, it is exactly a {other}; moved")
+    return frame.model_copy(update=moved)
 
 
 def resolve_scope(frame, trace):
@@ -31,12 +49,17 @@ def resolve_scope(frame, trace):
         for term in terms:
             narrow = {"batch_ids": scope["batch_ids"],
                       "college_ids": [i for e in scope["colleges"] for i in e["ids"]]}
+            if kind == "paper" and split_paper(term):               # "Applied Chemistry lab" -> the subject
+                term = split_paper(term)
             r = resolve(kind, term, {k: v for k, v in narrow.items() if v})
             if r["status"] != "ok":
                 return None, {"status": r["status"], "answer": r["message"], "options": r.get("options")}
             scope[PLURAL[kind]].append({"term": term, "ids": r["ids"], "name": r["key"]})
             trace.append(f"Resolved {kind} '{term}' -> {r['key']} ids={r['ids'][:6]}"
                          f"{'...' if len(r['ids']) > 6 else ''} ({r['how']})")
+    question = pick_paper_part(frame, scope, trace)
+    if question:
+        return None, question
     if scope["roll_numbers"]:
         missing = resolve_rolls(scope["roll_numbers"])
         if missing:
@@ -49,6 +72,38 @@ def resolve_scope(frame, trace):
                           "answer": f"There is no {e} exam in the data. Exams with results: {', '.join(exams)}."}
     scope["grades"], scope["exams"], scope["exam_types"] = list(frame.grades), list(frame.exams), list(frame.exam_types)
     return scope, None
+
+
+def pick_paper_part(frame, scope, trace):
+    """A subject whose theory paper and lab share one name (Applied Chemistry): use the part the user named,
+    or ask. The lab may also be stored as '<subject> LAB', so both names count. Returns a reply or None.
+    One student's record and questions about several subjects keep both parts, with a warning."""
+    split = [e for e in scope["papers"] if e["name"] in get_catalog().split_papers]
+    if not split or frame.paper_part == "both":
+        return None
+    entry = split[0]
+    credits = get_catalog().split_papers[entry["name"]]
+    lab_name = entry["name"] + " LAB"
+    narrow = {"batch_ids": scope["batch_ids"], "college_ids": [i for e in scope["colleges"] for i in e["ids"]],
+              "branch_ids": [i for e in scope["branches"] for i in e["ids"]]}
+    rows = paper_rows_in_scope([entry["name"], lab_name], {k: v for k, v in narrow.items() if v})
+    stored = {c for name, c in rows if name == entry["name"]}
+    if len(scope["papers"]) > 1 or scope["roll_numbers"]:
+        if stored & set(credits["theory"]) and stored & set(credits["lab"]):
+            scope["mixed_paper"] = entry["name"]
+        return None
+    if frame.paper_part:
+        scope["credits"] = credits[frame.paper_part]
+        if frame.paper_part == "lab" and any(name == lab_name for name, _ in rows):
+            scope["papers"].append({"term": lab_name, "ids": resolve("paper", lab_name)["ids"], "name": lab_name})
+        trace.append(f"Resolved the {frame.paper_part} part of {entry['name']}: credits = {scope['credits']}")
+        return None
+    if stored & set(credits["theory"]) and stored & set(credits["lab"]):
+        return {"status": "ask", "answer": f"{entry['name']} is both a theory paper and a lab in the data, under the "
+                                           "same name. Which one do you mean?",
+                "options": [f"{entry['name']}: theory paper", f"{entry['name']}: lab",
+                            f"{entry['name']}: both together"]}
+    return None
 
 
 TEXT_COLUMNS = ("paper", "roll_number", "grade", "exam", "exam_type")
@@ -77,6 +132,8 @@ def describe(frame, scope=None):
     parts = [frame.task or "?"]
     if frame.pass_basis:
         parts.append(frame.pass_basis.replace("_", " "))
+    if frame.measure == "pass_rate" and frame.outcome == "fail":
+        parts.append("the share that FAILED")
     if frame.n:
         parts.append(f"N = {frame.n}")
     if frame.threshold is not None:
@@ -90,6 +147,8 @@ def describe(frame, scope=None):
         parts.append("all batches (none named)")
     for kind in ("colleges", "branches", "papers"):
         parts += [e["name"] for e in scope.get(kind, [])] or getattr(frame, kind)
+    if scope.get("credits"):
+        parts.append(f"{frame.paper_part} only")
     if frame.semesters:
         parts.append("semester " + ", ".join(map(str, frame.semesters)))
     if frame.roll_numbers:

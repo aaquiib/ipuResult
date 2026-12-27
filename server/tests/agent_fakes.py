@@ -32,10 +32,12 @@ def Q(**kw):
 
 
 def run_tests(module_globals):
-    """Run every test_* function of a module without pytest; exit 1 on any failure."""
+    """Run every test_* function of a module without pytest (or just those named on the command line);
+    exit 1 on any failure."""
     import traceback
     failed = 0
-    tests = [(k, v) for k, v in module_globals.items() if k.startswith("test_") and callable(v)]
+    tests = [(k, v) for k, v in module_globals.items() if k.startswith("test_") and callable(v)
+             and (not sys.argv[1:] or k in sys.argv[1:])]
     for name, fn in tests:
         try:
             fn()
